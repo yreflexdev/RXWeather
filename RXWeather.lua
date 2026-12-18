@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.4"
+local VERSION = "v1.5"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -75,7 +75,10 @@ local S = {
     keepGoing = false,     -- depois de achar, continua trocando
     waitTime = 10,         -- espera maxima o clima aparecer (s)
     autoExec = true,       -- roda de novo ao trocar de servidor
-    execDelay = 12,        -- espera no servidor novo antes de rodar (s)
+    execDelay = 25,        -- espera no servidor novo antes de rodar (s) (maior = menos crash)
+    settle = 2,            -- depois que o clima aparece, espera isso antes de decidir (s)
+    hopDelay = 0,          -- pausa antes de cada troca de servidor (s)
+    minFree = 2,           -- vagas livres minimas no servidor escolhido
     onFound = true,        -- webhook quando achar
     onEach = false,        -- webhook de cada servidor checado
     mention = false,       -- @everyone
@@ -94,6 +97,8 @@ pcall(function()
         end
     end
 end)
+
+if (tonumber(S.execDelay) or 0) < 20 then S.execDelay = 25 end
 
 local function save()
     if not writefile then return end
@@ -174,7 +179,10 @@ local function queueSelf(force)
         "  local lp = P.LocalPlayer",
         "  local c = lp and lp.Character",
         " until (c and c:FindFirstChild('HumanoidRootPart') and lp:FindFirstChildOfClass('PlayerGui')) or os.clock() - t0 > 60",
-        " task.wait(" .. tostring(S.execDelay) .. ")",
+        -- le a espera salva na hora (vale mesmo se mudar depois de preparar)
+        " local d = " .. tostring(S.execDelay),
+        " pcall(function() d = tonumber(game:GetService('HttpService'):JSONDecode(readfile('RXWeather.json')).execDelay) or d end)",
+        " task.wait(d)",
         " " .. src,
         " if ok and type(s) == 'string' then",
         "  local f, e = loadstring(s)",
@@ -305,7 +313,7 @@ local function pickServer()
         if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then break end
         for _, sv in ipairs(data.data) do
             if sv.id ~= game.JobId and not seen[sv.id]
-                and (tonumber(sv.playing) or 0) < (tonumber(sv.maxPlayers) or 0) - 1 then
+                and (tonumber(sv.playing) or 0) <= (tonumber(sv.maxPlayers) or 0) - S.minFree then
                 table.insert(options, sv.id)
             end
         end
@@ -330,6 +338,7 @@ local function hop(manual)
             table.insert(S.visited, id)
             while #S.visited > 300 do table.remove(S.visited, 1) end
             save()
+            if S.hopDelay > 0 then task.wait(S.hopDelay) end
             local q = queueSelf(true)
             setStatus("Trocando para " .. id:sub(1, 8) .. "..." ..
                 (q and "" or "\n(sem queue_on_teleport: use a pasta autoexec)"))
@@ -396,7 +405,7 @@ local function hunt()
         else
             -- o clima ja apareceu (e nao e o procurado) ou o tempo acabou: troca
             local elapsed = os.clock() - t0
-            if (weather and elapsed >= 2) or elapsed >= S.waitTime then
+            if (weather and elapsed >= S.settle) or elapsed >= S.waitTime then
                 addHistory(weather)
                 if S.onEach then task.spawn(sendWebhook, "Servidor checado", 0x5865F2, weather) end
                 table.insert(S.visited, game.JobId)
@@ -455,7 +464,7 @@ do
 end
 
 local win = Instance.new("Frame")
-win.Size = UDim2.fromOffset(280, 250)
+win.Size = UDim2.fromOffset(290, 380)
 win.Position = UDim2.new(0.5, -140, 0, 70)
 win.BackgroundColor3 = C.bg
 win.Parent = gui
@@ -646,20 +655,59 @@ local function button(text, color, callback)
 end
 
 step()
--- painel super simples: status, clima procurado, procurar, trocar, entrar
+-- painel: so titulos
+local function num(title, key, lo, hi)
+    input(title, S[key], function(t, box)
+        local n = tonumber(t)
+        if n and n >= lo and n <= hi then S[key] = n end
+        box.Text = tostring(S[key])
+        save()
+    end)
+end
+local function flag(title, key, after)
+    return toggle(title, S[key], function(v)
+        S[key] = v
+        save()
+        if after then after(v) end
+    end)
+end
+
 UI.status = info("Clima aqui: ...", C.text)
+
+section("PROCURA")
 input("Clima procurado", S.target, function(t, box)
     if t ~= "" then S.target = t end
     box.Text = S.target
     save()
 end)
-UI.huntToggle = toggle("Procurar", S.hunting, function(v)
-    S.hunting = v
-    save()
+UI.huntToggle = flag("Procurar", "hunting", function(v)
     if v then task.spawn(hunt) end
 end)
+flag("Continuar depois de achar", "keepGoing")
+num("Esperar o clima no máximo (s)", "waitTime", 3, 120)
+num("Esperar depois do clima aparecer (s)", "settle", 0, 30)
+num("Pausa antes de trocar (s)", "hopDelay", 0, 60)
+num("Vagas livres mínimas", "minFree", 1, 20)
 button("TROCAR DE SERVIDOR", nil, function() hop(true) end)
-local joinBox = input("Entrar (JobId/link)", "", function() end)
+button("LIMPAR VISITADOS", C.danger, function()
+    S.visited, S.history = {}, {}
+    save()
+end)
+
+section("EXECUTAR DE NOVO")
+flag("Executar ao entrar em outro servidor", "autoExec")
+num("Esperar para executar (s)", "execDelay", 5, 120)
+
+section("DISCORD")
+flag("Avisar quando achar", "onFound")
+flag("Avisar cada servidor", "onEach")
+flag("Marcar @everyone", "mention")
+button("TESTAR WEBHOOK", C.accent, function()
+    if sendWebhook("Teste", 0xFEE75C, readWeather()) then setStatus("Webhook enviado") end
+end)
+
+section("ENTRAR")
+local joinBox = input("JobId ou link", "", function() end)
 joinBox.PlaceholderText = "cole aqui"
 button("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
 function UI.refresh() end
