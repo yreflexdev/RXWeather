@@ -7,7 +7,51 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v2.3"
+local VERSION = "v2.4"
+
+----------------------------------------------------------------
+-- PROTECAO 1: uma execucao por vez (autoexec + fila + manual ao mesmo tempo)
+----------------------------------------------------------------
+do
+    local ok, g = pcall(function() return getgenv and getgenv() end)
+    if ok and type(g) == "table" then
+        local lock = g.RXW_LOADING
+        -- outra copia esta carregando agora (ha menos de 60s): esta para aqui
+        if lock and lock.job == game.JobId and os.clock() - lock.t < 60 then
+            return
+        end
+        g.RXW_LOADING = {job = game.JobId, t = os.clock()}
+    end
+end
+
+----------------------------------------------------------------
+-- PROTECAO 2: detecta crash da vez anterior (arquivo de fase)
+-- boot -> ready -> teleport. Se a ultima vez ficou em "boot", o jogo fechou
+-- no meio do carregamento: entra em MODO SEGURO.
+----------------------------------------------------------------
+local PHASE_FILE = "RXWeather_fase.json"
+local crashes = 0
+pcall(function()
+    local okr, raw = pcall(readfile, PHASE_FILE)
+    if okr and type(raw) == "string" and raw ~= "" then
+        local d = game:GetService("HttpService"):JSONDecode(raw)
+        if type(d) == "table" then
+            crashes = tonumber(d.crashes) or 0
+            if d.phase == "boot" and os.time() - (tonumber(d.t) or 0) < 900 then
+                crashes += 1
+            elseif d.phase == "ready" or d.phase == "teleport" then
+                crashes = 0
+            end
+        end
+    end
+end)
+local function setPhase(phase)
+    pcall(function()
+        writefile(PHASE_FILE, game:GetService("HttpService"):JSONEncode(
+            {phase = phase, t = os.time(), crashes = crashes}))
+    end)
+end
+local SAFE = crashes >= 1 -- modo seguro: mais espera, menos coisas ao carregar
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -28,15 +72,17 @@ do
         end
         task.wait(0.5)
     end
-    task.wait(2)
+    -- PROTECAO 3: espera extra (maior no modo seguro)
+    task.wait(SAFE and 8 or 2)
 end
+setPhase("boot")
 
 -- carregamento leve: so pequenas pausas entre as partes
 local function log(msg)
     print("[RX WEATHER] " .. msg)
 end
 local function step()
-    task.wait(0.05)
+    task.wait(SAFE and 0.3 or 0.05)
 end
 
 -- nao roda duas vezes NESTE servidor (fila do teleporte + autoexec).
@@ -127,6 +173,13 @@ end)
 
 -- so na primeira vez com esta versao: a espera antiga (12s) sobe para 25s.
 -- Depois disso vale o que voce escolher (antes isso resetava todo carregamento).
+-- PROTECAO 4: depois de crash, espera mais para executar; com 2+ crashes seguidos
+-- desliga a fila do executor (o queue_on_teleport do Xeno e o suspeito principal)
+if SAFE then
+    if (tonumber(S.execDelay) or 0) < 40 then S.execDelay = 40 end
+    if crashes >= 2 then S.useQueue = false end
+end
+
 local CFG_VERSION = 3
 if S.cfgVer < CFG_VERSION then
     -- atualizacao: todos os valores voltam para os novos padroes UMA vez
@@ -244,6 +297,9 @@ local function queueSelf(force)
         " local d = " .. tostring(S.execDelay),
         " pcall(function() d = tonumber(game:GetService('HttpService'):JSONDecode(readfile('RXWeather.json')).execDelay) or d end)",
         " task.wait(d)",
+        -- PROTECAO 9: ja abriu por outro caminho (autoexec)? nao baixa de novo
+        " local pg2 = P.LocalPlayer and P.LocalPlayer:FindFirstChildOfClass('PlayerGui')",
+        " if pg2 and pg2:FindFirstChild('RXWeather') then return end",
         " " .. src,
         " if ok and type(s) == 'string' then",
         "  local f, e = loadstring(s)",
@@ -360,19 +416,43 @@ connect(TeleportService.TeleportInitFailed, function(plr, result, msg)
 end)
 
 -- um teleporte por vez; espera ate 25s pelo resultado antes de tentar outro
+-- PROTECAO 7: no maximo 1 teleporte a cada 8s e 6 por minuto (o Roblox limita)
+local teleTimes = {}
+local function teleportAllowed()
+    local now = os.clock()
+    local recent = {}
+    for _, t in ipairs(teleTimes) do
+        if now - t < 60 then table.insert(recent, t) end
+    end
+    teleTimes = recent
+    if #recent >= 6 then return false, 60 - (now - recent[1]) end
+    local last = recent[#recent]
+    if last and now - last < 8 then return false, 8 - (now - last) end
+    return true
+end
+
 local function safeTeleport(placeId, jobId)
     if teleporting then return false end
+    local okNow, wait = teleportAllowed()
+    if not okNow then
+        setStatus(string.format("Esperando %.0fs para trocar (proteção)", wait))
+        task.wait(wait)
+    end
+    table.insert(teleTimes, os.clock())
     teleporting, teleFailed = true, false
+    setPhase("teleport")
     queueSelf(true)
     task.wait(0.5)
     local ok = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, player) end)
     if not ok then
         teleporting = false
+        setPhase("ready")
         return false
     end
     local t0 = os.clock()
     while teleporting and not teleFailed and os.clock() - t0 < 25 do task.wait(0.5) end
     teleporting = false
+    if teleFailed then setPhase("ready") end
     return not teleFailed
 end
 
@@ -380,6 +460,7 @@ step()
 ----------------------------------------------------------------
 -- TROCAR DE SERVIDOR (servidores publicos que ainda nao visitou)
 ----------------------------------------------------------------
+local pickFails = 0
 local function pickServer()
     local seen = {}
     for _, id in ipairs(S.visited) do seen[id] = true end
@@ -388,7 +469,13 @@ local function pickServer()
         local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100%s",
             game.PlaceId, math.random() < 0.5 and "Asc" or "Desc", cursor and ("&cursor=" .. cursor) or "")
         local ok, body = pcall(function() return game:HttpGet(url) end)
-        if not ok then break end
+        if not ok then
+            -- PROTECAO 8: a lista falhou (limite do Roblox): espera mais na proxima
+            pickFails = (pickFails or 0) + 1
+            task.wait(math.min(30, 3 * pickFails))
+            break
+        end
+        pickFails = 0
         local ok2, data = pcall(function() return Http:JSONDecode(body) end)
         if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then break end
         for _, sv in ipairs(data.data) do
@@ -908,7 +995,12 @@ UI.msg = "Pronto"
 task.spawn(function()
     task.wait(3)
     while not unloaded do
-        UI.status.Text = "Clima aqui: " .. (readWeather() or "?") .. "\n" .. tostring(UI.msg)
+        pcall(function()
+            local extra = ""
+            if SAFE then extra = extra .. "\nMODO SEGURO (crash anterior)" .. (S.useQueue and "" or " - fila desligada") end
+            if UI.newVersion then extra = extra .. "\nVersão " .. UI.newVersion .. " no GitHub: entra no próximo servidor" end
+            UI.status.Text = "Clima aqui: " .. (readWeather() or "?") .. "\n" .. tostring(UI.msg) .. extra
+        end)
         task.wait(1)
     end
 end)
@@ -918,20 +1010,29 @@ if S.hunting then
 end
 
 -- copia do script no PC (o proximo servidor carrega dela, sem internet)
-task.delay(5, function()
+task.delay(SAFE and 60 or 20, function()
     if unloaded or not writefile then return end
     local ok, src = pcall(function() return game:HttpGet(SCRIPT_URL .. "?t=" .. tostring(tick())) end)
     if ok and type(src) == "string" and src:find("RX WEATHER", 1, true) then
         pcall(writefile, CACHE, src)
-        -- auto atualizar: se o GitHub tem outra versao, roda ela no lugar desta
+        -- PROTECAO 5: versao nova no GitHub NAO roda por cima desta (podia crashar);
+        -- ela entra sozinha no proximo servidor (a fila sempre baixa a mais nova)
         local remote = src:match('local VERSION = "([^"]+)"')
-        local function vnum(v) return tonumber((v or ""):match("([%d%.]+)")) or 0 end
-        if remote and vnum(remote) > vnum(VERSION) then
-            log("versão nova no GitHub (" .. remote .. "), atualizando...")
-            local f = loadstring(src)
-            if f then task.spawn(f) end
+        if remote and remote ~= VERSION then
+            UI.newVersion = remote
         end
     end
+end)
+
+-- PROTECAO 6: 10s rodando sem problema = carregamento ok (zera o contador de crash)
+task.delay(10, function()
+    if unloaded then return end
+    crashes = 0
+    setPhase("ready")
+    pcall(function()
+        local g = getgenv and getgenv()
+        if g then g.RXW_LOADING = nil end
+    end)
 end)
 
 -- prepara a execucao no proximo servidor (qualquer troca: procura, portal, entrar)
