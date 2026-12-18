@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.9"
+local VERSION = "v2.0"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -96,12 +96,24 @@ local S = {
 S.cfgVer = 0
 S.winX, S.winY = -1, -1     -- posicao da janela (-1 = padrao)
 S.joinText = ""             -- ultimo JobId/link colado
+S.savedAt = 0               -- quando salvou (o mais novo entre arquivo e memoria vence)
 pcall(function()
     local ok, raw = pcall(readfile, FILE)
     if not ok or type(raw) ~= "string" or raw == "" then return end
     local d = Http:JSONDecode(raw)
     if type(d) == "table" then
         for k, v in pairs(d) do
+            if S[k] ~= nil and type(v) == type(S[k]) then S[k] = v end
+        end
+    end
+end)
+
+-- backup na memoria do Xeno (continua entre servidores): usado se o arquivo nao abrir
+pcall(function()
+    local g = getgenv and getgenv()
+    local mem = g and g.RXW_SETTINGS
+    if type(mem) == "table" and (tonumber(mem.savedAt) or 0) > (tonumber(S.savedAt) or 0) then
+        for k, v in pairs(mem) do
             if S[k] ~= nil and type(v) == type(S[k]) then S[k] = v end
         end
     end
@@ -117,6 +129,15 @@ end
 -- salva no arquivo do executor (pasta workspace do Xeno): RXWeather.json
 local saveQueued = false
 local function saveNow()
+    S.savedAt = os.time()
+    pcall(function()
+        local g = getgenv and getgenv()
+        if g then
+            local copy = {}
+            for k, v in pairs(S) do copy[k] = v end
+            g.RXW_SETTINGS = copy
+        end
+    end)
     if not writefile then return false end
     local ok = pcall(function() writefile(FILE, Http:JSONEncode(S)) end)
     return ok
@@ -193,10 +214,12 @@ local function queueSelf(force)
     if not q then return false end
     -- primeiro a copia salva no PC (nao precisa de internet no meio do carregamento);
     -- se nao tiver, baixa do GitHub
+    -- (copia de outra versao e ignorada: uma copia velha voltava os valores salvos)
     local src = string.format(
-        'local ok, s = pcall(readfile, %q) if not ok or type(s) ~= "string" or #s < 1000 then ' ..
+        'local ok, s = pcall(readfile, %q) ' ..
+        'if not ok or type(s) ~= "string" or not s:find(%q, 1, true) then ' ..
         'ok, s = pcall(function() return game:HttpGet(%q .. "?t=" .. tostring(tick())) end) end',
-        CACHE, SCRIPT_URL)
+        CACHE, 'local VERSION = "' .. VERSION .. '"', SCRIPT_URL)
     local code = table.concat({
         "task.spawn(function()",
         " if not game:IsLoaded() then game.Loaded:Wait() end",
@@ -738,7 +761,7 @@ local function num(title, key, lo, hi, stepBy)
         n = math.clamp(math.floor(n * 10 + 0.5) / 10, lo, hi)
         S[key] = n
         box.Text = tostring(n)
-        save()
+        saveNow()
     end
     local function small(text, x, delta)
         local b = Instance.new("TextButton")
@@ -763,7 +786,7 @@ end
 local function flag(title, key, after)
     return toggle(title, S[key], function(v)
         S[key] = v
-        save()
+        saveNow()
         if after then after(v) end
     end)
 end
@@ -885,10 +908,10 @@ if S.hunting then
 end
 
 -- copia do script no PC (o proximo servidor carrega dela, sem internet)
-task.delay(15, function()
+task.delay(5, function()
     if unloaded or not writefile then return end
     local ok, src = pcall(function() return game:HttpGet(SCRIPT_URL .. "?t=" .. tostring(tick())) end)
-    if ok and type(src) == "string" and #src > 1000 and src:find("RX WEATHER", 1, true) then
+    if ok and type(src) == "string" and src:find('local VERSION = "' .. VERSION .. '"', 1, true) then
         pcall(writefile, CACHE, src)
     end
 end)
