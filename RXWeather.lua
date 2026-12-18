@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.8"
+local VERSION = "v1.9"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -92,25 +92,47 @@ local S = {
     found = {},            -- servidores onde achou
 }
 
+-- carrega tudo que foi salvo (sem depender de isfile, que alguns executores nao tem)
+S.cfgVer = 0
+S.winX, S.winY = -1, -1     -- posicao da janela (-1 = padrao)
+S.joinText = ""             -- ultimo JobId/link colado
 pcall(function()
-    if isfile and readfile and isfile(FILE) then
-        local d = Http:JSONDecode(readfile(FILE))
-        if type(d) == "table" then
-            for k, v in pairs(d) do
-                if S[k] ~= nil and type(v) == type(S[k]) then S[k] = v end
-            end
+    local ok, raw = pcall(readfile, FILE)
+    if not ok or type(raw) ~= "string" or raw == "" then return end
+    local d = Http:JSONDecode(raw)
+    if type(d) == "table" then
+        for k, v in pairs(d) do
+            if S[k] ~= nil and type(v) == type(S[k]) then S[k] = v end
         end
     end
 end)
 
-if (tonumber(S.execDelay) or 0) < 20 then S.execDelay = 25 end
+-- so na primeira vez com esta versao: a espera antiga (12s) sobe para 25s.
+-- Depois disso vale o que voce escolher (antes isso resetava todo carregamento).
+if S.cfgVer < 2 then
+    if (tonumber(S.execDelay) or 0) < 20 then S.execDelay = 25 end
+    S.cfgVer = 2
+end
 
+-- salva no arquivo do executor (pasta workspace do Xeno): RXWeather.json
+local saveQueued = false
+local function saveNow()
+    if not writefile then return false end
+    local ok = pcall(function() writefile(FILE, Http:JSONEncode(S)) end)
+    return ok
+end
 local function save()
-    if not writefile then return end
-    pcall(function() writefile(FILE, Http:JSONEncode(S)) end)
+    -- junta varias mudancas seguidas numa gravacao so
+    if saveQueued then return end
+    saveQueued = true
+    task.delay(0.3, function()
+        saveQueued = false
+        saveNow()
+    end)
 end
 
 local unloaded = false
+task.defer(saveNow)
 local connections = {}
 local function connect(signal, fn)
     local c = signal:Connect(fn)
@@ -490,7 +512,7 @@ end
 
 local win = Instance.new("Frame")
 win.Size = UDim2.fromOffset(300, 460)
-win.Position = UDim2.new(0.5, -140, 0, 70)
+win.Position = (S.winX >= 0) and UDim2.fromOffset(S.winX, S.winY) or UDim2.new(0.5, -150, 0, 70)
 win.BackgroundColor3 = C.bg
 win.Parent = gui
 corner(win, 12)
@@ -782,7 +804,10 @@ button("TESTAR WEBHOOK", C.accent, function()
 end)
 
 section("ENTRAR")
-local joinBox = input("JobId ou link", "", function() end)
+local joinBox = input("JobId ou link", S.joinText, function(t)
+    S.joinText = t
+    save()
+end)
 joinBox.PlaceholderText = "cole aqui"
 button("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
 function UI.refresh() end
@@ -791,6 +816,7 @@ step()
 -- botao do topo: X fecha (2 cliques)
 local function unload()
     if unloaded then return end
+    saveNow()
     unloaded = true
     for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     pcall(function() gui:Destroy() end)
@@ -836,6 +862,11 @@ local function draggable(handle, target, onClick)
     end)
 end
 draggable(header, win, nil)
+-- guarda onde voce deixou a janela
+connect(win:GetPropertyChangedSignal("AbsolutePosition"), function()
+    S.winX, S.winY = math.floor(win.AbsolutePosition.X), math.floor(win.AbsolutePosition.Y)
+    save()
+end)
 
 ----------------------------------------------------------------
 -- LOOP DO PAINEL + CONTINUA A PROCURA DEPOIS DO TELEPORTE
