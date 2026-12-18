@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.8"
+local VERSION = "v3.9"
 
 ----------------------------------------------------------------
 -- INICIO RAPIDO: so espera o basico do jogo existir
@@ -50,6 +50,14 @@ local genv = {}
 pcall(function() if getgenv then genv = getgenv() end end)
 if genv.RXW_Unload then pcall(genv.RXW_Unload) end
 
+-- varias contas abrindo juntas: cada uma espera um tempo diferente antes de comecar
+task.wait(1 + (player.UserId % 7) * 0.6 + math.random() * 1.5)
+
+-- carrega em partes, com pausa entre elas
+local function step()
+    task.wait(0.2)
+end
+
 local Http = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 local UIS = game:GetService("UserInputService")
@@ -70,8 +78,9 @@ local S = {
     hopGap = 3,          -- intervalo minimo entre trocas (s)
     expireMin = 30,      -- apaga servidores do cache depois de X minutos (0 = nunca)
     onlyTarget = false,  -- lista mostra so servidores com o clima procurado
-    noRender = true,     -- nao desenha o mundo 3D (maximo de FPS; a interface continua)
-    fpsCap = 0,          -- limite de FPS (0 = sem limite)
+    noRender = true,     -- nao desenha o mundo 3D (a interface continua)
+    fpsCap = 10,         -- limite de FPS (0 = sem limite)
+    fpsFix = false,
     onFound = true,      -- Discord quando achar
     onEach = false,      -- Discord de cada servidor checado
     mention = false,     -- @everyone
@@ -134,29 +143,48 @@ local UI = {msg = "Pronto"}
 -- MAXIMO DE FPS: para de desenhar o mundo 3D (a tela fica preta, mas a interface e o
 -- clima do topo continuam) e baixa a qualidade grafica
 local RunService = game:GetService("RunService")
+-- uma vez: o padrao novo e 10 FPS
+if not S.fpsFix then
+    S.fpsCap, S.fpsFix = 10, true
+end
+
+-- graficos no minimo (uma vez por servidor; leve)
+local function lowGraphics()
+    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+    pcall(function() UserSettings():GetService("UserGameSettings").SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1 end)
+    pcall(function() settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04 end)
+    local L = game:GetService("Lighting")
+    pcall(function() L.GlobalShadows = false end)
+    pcall(function() L.FogEnd = 9e9 end)
+    pcall(function()
+        for _, e in ipairs(L:GetChildren()) do
+            if e:IsA("PostEffect") or e:IsA("Atmosphere") or e:IsA("Clouds") then e.Enabled = false end
+        end
+    end)
+    pcall(function()
+        local t = workspace:FindFirstChildOfClass("Terrain")
+        if t then
+            t.Decoration = false
+            t.WaterWaveSize, t.WaterWaveSpeed, t.WaterReflectance, t.WaterTransparency = 0, 0, 0, 1
+        end
+    end)
+end
+
 local function applyRender()
     pcall(function() RunService:Set3dRenderingEnabled(not S.noRender) end)
-    if S.noRender then
-        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
-    end
     local cap = (tonumber(S.fpsCap) or 0) > 0 and S.fpsCap or 1000
     pcall(function() if setfpscap then setfpscap(cap) end end)
 end
 applyRender()
--- CONSOLE: tudo que acontece vai para a janela "RX CONSOLE" (ultimas 300 linhas)
-local LOGS = {}
-local function clog(kind, text)
-    local line = os.date("%H:%M:%S") .. "  [" .. kind .. "]  " .. tostring(text):gsub("[\r\n]+", " ")
-    table.insert(LOGS, line)
-    if #LOGS > 300 then table.remove(LOGS, 1) end
-    if UI.pushLog then pcall(UI.pushLog, line, kind) end
-end
+task.delay(3, lowGraphics)
+-- sem console: os registros sao ignorados (menos coisa rodando)
+local function clog() end
 
 local function setStatus(text)
-    if UI.msg ~= text then clog("STATUS", text) end
     UI.msg = text
 end
 
+step()
 ----------------------------------------------------------------
 -- CACHE DE SERVIDORES
 ----------------------------------------------------------------
@@ -334,6 +362,7 @@ local function agoText(t)
     return math.floor(d / 3600) .. " h"
 end
 
+step()
 ----------------------------------------------------------------
 -- CLIMA: texto no topo da tela do jogo
 ----------------------------------------------------------------
@@ -352,6 +381,7 @@ local function isTarget(w)
     return w ~= nil and S.target ~= "" and w:lower():find(S.target:lower(), 1, true) ~= nil
 end
 
+step()
 ----------------------------------------------------------------
 -- DISCORD
 ----------------------------------------------------------------
@@ -415,6 +445,7 @@ local function sendWebhook(title, color, weather)
     return false
 end
 
+step()
 ----------------------------------------------------------------
 -- TELEPORTE (um por vez, com limite de frequencia)
 ----------------------------------------------------------------
@@ -488,6 +519,7 @@ local function joinServer(text)
     end)
 end
 
+step()
 ----------------------------------------------------------------
 -- TROCAR DE SERVIDOR (pula os que estao no cache)
 ----------------------------------------------------------------
@@ -633,6 +665,7 @@ end
 --  * deu certo 3x seguidas: diminui 5% o intervalo (vai achando o maximo)
 --  * limite: aumenta 50% o intervalo e pausa 15s, 30s, 60s... (ate 2 min)
 task.spawn(function()
+    task.wait(6) -- so comeca depois do script todo carregado
     while not unloaded do
         local t = now()
         local nextAt = math.max(crawl.lastReq + crawl.interval, crawl.cooldownUntil)
@@ -741,6 +774,7 @@ local function hop(manual)
     hopping = false
 end
 
+step()
 ----------------------------------------------------------------
 -- PROCURA
 ----------------------------------------------------------------
@@ -786,6 +820,7 @@ local function hunt()
     hunting = false
 end
 
+step()
 ----------------------------------------------------------------
 -- TELA
 ----------------------------------------------------------------
@@ -842,7 +877,7 @@ header.AutoButtonColor = false
 header.Parent = win
 corner(header, 12)
 local title = label(header, "RX WEATHER  ·  " .. VERSION, 13, C.text, Enum.Font.GothamBlack)
-title.Size = UDim2.new(1, -100, 1, 0)
+title.Size = UDim2.new(1, -50, 1, 0)
 title.Position = UDim2.fromOffset(12, 0)
 
 local body = Instance.new("ScrollingFrame")
@@ -1013,6 +1048,7 @@ local function bigButton(text, color, fn)
     return b
 end
 
+step()
 ----------------------------------------------------------------
 -- CONTEUDO DO PAINEL
 ----------------------------------------------------------------
@@ -1036,6 +1072,7 @@ do
 end
 place(statusBox)
 
+step()
 section("PROCURA", "Troca de servidor sozinho até achar o clima. Lê o clima no topo da tela do jogo.")
 textInput("Clima procurado", "Parte do nome já serve (ex.: Aurora)", S.target, 100, function(t, box)
     if t ~= "" then S.target = t end
@@ -1053,10 +1090,12 @@ num("Vagas livres mínimas", "Só entra em servidor com essas vagas", "minFree",
 num("Intervalo entre trocas (s)", "Menor = mais rápido (muito baixo o Roblox recusa)", "hopGap", 1)
 bigButton("TROCAR DE SERVIDOR AGORA", nil, function() hop(true) end)
 
-section("DESEMPENHO", "Para várias contas abertas: menos uso de PC e mais FPS.")
-toggle("Não renderizar o mundo (máx FPS)", "Tela preta; interface e clima continuam funcionando", "noRender", applyRender)
-num("Limite de FPS (0 = sem limite)", "Baixo (ex.: 15) economiza PC com várias contas", "fpsCap", 5, applyRender)
+step()
+section("DESEMPENHO", "Para várias contas abertas: FPS limitado e gráficos no mínimo.")
+toggle("Não renderizar o mundo", "Tela preta; interface e clima continuam funcionando", "noRender", applyRender)
+num("Limite de FPS (0 = sem limite)", "Padrão 10: economiza PC com várias contas", "fpsCap", 5, applyRender)
 
+step()
 section("DISCORD", "O link do webhook fica fixo no script.")
 toggle("Avisar quando achar", "Manda Join Server, clima, jogadores e link", "onFound")
 toggle("Avisar cada servidor checado", "Uma mensagem por servidor visitado", "onEach")
@@ -1065,6 +1104,7 @@ bigButton("TESTAR WEBHOOK", C.accent, function()
     if sendWebhook("Teste", 0xFEE75C, readWeather()) then setStatus("Webhook enviado") end
 end)
 
+step()
 section("ENTRAR EM SERVIDOR", "Cole o JobId, o código do Discord ou o link do navegador.")
 local joinBox = textInput("JobId ou link", nil, S.joinText, 150, function(t)
     S.joinText = t
@@ -1073,6 +1113,7 @@ end)
 joinBox.PlaceholderText = "cole aqui"
 bigButton("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
 
+step()
 section("EQUIPE (CONTAS)",
     "Todas as contas com o RX WEATHER aberto. ★ = líder (pede a lista de servidores). Nenhuma entra no servidor de outra nem nos do cache.")
 UI.teamLabel = label(body, "Só esta conta por enquanto", 11, C.text, Enum.Font.Code)
@@ -1105,6 +1146,7 @@ function UI.refreshTeam()
     UI.teamLabel.Text = table.concat(lines, "\n")
 end
 
+step()
 section("SERVIDORES SALVOS (CACHE)",
     "Servidores já checados por TODAS as contas: nenhuma entra neles até apagar. Entrar, Editar (anotação) ou X (remover para a equipe).")
 num("Apagar depois de (min)", "0 = nunca apaga sozinho", "expireMin", 5, function()
@@ -1222,163 +1264,7 @@ function UI.refreshList()
     end
 end
 
-----------------------------------------------------------------
--- JANELA DO CONSOLE (o que esta acontecendo, ao vivo)
-----------------------------------------------------------------
-local con = Instance.new("Frame")
-con.Size = UDim2.fromOffset(460, 340)
-con.Position = (S.conX >= 0) and UDim2.fromOffset(S.conX, S.conY) or UDim2.new(0.5, 180, 0, 60)
-con.BackgroundColor3 = C.bg
-con.Visible = S.conOpen
-con.Parent = gui
-corner(con, 12)
-
-local conHeader = Instance.new("TextButton")
-conHeader.Size = UDim2.new(1, 0, 0, 34)
-conHeader.BackgroundColor3 = C.header
-conHeader.Text = ""
-conHeader.AutoButtonColor = false
-conHeader.Parent = con
-corner(conHeader, 12)
-local conTitle = label(conHeader, "RX CONSOLE", 12, C.text, Enum.Font.GothamBlack)
-conTitle.Size = UDim2.new(1, -200, 1, 0)
-conTitle.Position = UDim2.fromOffset(12, 0)
-
-local function conButton(text, x, w, color, fn)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.fromOffset(w, 22)
-    b.Position = UDim2.new(1, x, 0.5, -11)
-    b.BackgroundColor3 = color or C.item
-    b.Text = text
-    b.TextColor3 = C.text
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 10
-    b.Parent = conHeader
-    corner(b, 6)
-    connect(b.MouseButton1Click, fn)
-end
-
--- pesquisa (lupa)
-local search = Instance.new("TextBox")
-search.Size = UDim2.new(1, -16, 0, 24)
-search.Position = UDim2.fromOffset(8, 40)
-search.BackgroundColor3 = C.item
-search.Text = ""
-search.PlaceholderText = "🔍  pesquisar no console (ex.: TELEPORTE, falhou, Aurora)"
-search.TextColor3 = C.text
-search.PlaceholderColor3 = C.sub
-search.Font = Enum.Font.Gotham
-search.TextSize = 11
-search.TextXAlignment = Enum.TextXAlignment.Left
-search.ClearTextOnFocus = false
-search.Parent = con
-corner(search, 6)
-do
-    local p = Instance.new("UIPadding")
-    p.PaddingLeft = UDim.new(0, 8)
-    p.Parent = search
-end
-
-local conScroll = Instance.new("ScrollingFrame")
-conScroll.Size = UDim2.new(1, -16, 1, -76)
-conScroll.Position = UDim2.fromOffset(8, 70)
-conScroll.BackgroundColor3 = Color3.fromRGB(11, 12, 18)
-conScroll.BorderSizePixel = 0
-conScroll.ScrollBarThickness = 6
-conScroll.ScrollBarImageColor3 = C.accent
-conScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-conScroll.CanvasSize = UDim2.new()
-conScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-conScroll.Parent = con
-corner(conScroll, 8)
-do
-    local l = Instance.new("UIListLayout")
-    l.SortOrder = Enum.SortOrder.LayoutOrder
-    l.Parent = conScroll
-    local p = Instance.new("UIPadding")
-    p.PaddingTop, p.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
-    p.PaddingLeft, p.PaddingRight = UDim.new(0, 6), UDim.new(0, 8)
-    p.Parent = conScroll
-end
-
-local KIND_COLOR = {
-    TELEPORTE = Color3.fromRGB(120, 180, 255), LISTA = Color3.fromRGB(170, 170, 190),
-    RESERVA = Color3.fromRGB(190, 160, 255), CLIMA = Color3.fromRGB(110, 220, 150),
-    DISCORD = Color3.fromRGB(255, 200, 100), STATUS = Color3.fromRGB(210, 215, 230),
-}
-local function lineColor(line)
-    if line:find("falh", 1, true) or line:find("limitou", 1, true) or line:find("erro", 1, true) then
-        return Color3.fromRGB(255, 120, 120)
-    end
-    local kind = line:match("%[(%u+)%]")
-    return KIND_COLOR[kind] or Color3.fromRGB(200, 210, 230)
-end
-
--- uma etiqueta por linha (assim a barra de rolagem cresce certo)
-local conDirty, follow = true, true
-function UI.pushLog()
-    conDirty = true
-end
--- se voce subir a rolagem, para de descer sozinho; voltando para o fim, volta a seguir
-connect(conScroll:GetPropertyChangedSignal("CanvasPosition"), function()
-    local bottom = conScroll.AbsoluteCanvasSize.Y - conScroll.AbsoluteWindowSize.Y
-    follow = conScroll.CanvasPosition.Y >= bottom - 30
-end)
-connect(search:GetPropertyChangedSignal("Text"), function() conDirty = true end)
-
-task.spawn(function()
-    while not unloaded do
-        if conDirty and con.Visible then
-            conDirty = false
-            for _, c in ipairs(conScroll:GetChildren()) do
-                if c:IsA("TextLabel") then c:Destroy() end
-            end
-            local q = search.Text:lower()
-            local shown = {}
-            for i = #LOGS, 1, -1 do
-                local line = LOGS[i]
-                if q == "" or line:lower():find(q, 1, true) then
-                    table.insert(shown, 1, line)
-                    if #shown >= 150 then break end
-                end
-            end
-            for i, line in ipairs(shown) do
-                local l = Instance.new("TextLabel")
-                l.Size = UDim2.new(1, 0, 0, 0)
-                l.AutomaticSize = Enum.AutomaticSize.Y
-                l.BackgroundTransparency = 1
-                l.Text = line
-                l.TextColor3 = lineColor(line)
-                l.Font = Enum.Font.Code
-                l.TextSize = 11
-                l.TextWrapped = true
-                l.TextXAlignment = Enum.TextXAlignment.Left
-                l.LayoutOrder = i
-                l.Parent = conScroll
-            end
-            if follow then
-                task.wait() -- deixa a rolagem calcular o tamanho novo
-                conScroll.CanvasPosition = Vector2.new(0, 1e7) -- vai para o fim
-            end
-        end
-        task.wait(0.25)
-    end
-end)
-
-conButton("LIMPAR", -186, 56, nil, function()
-    table.clear(LOGS)
-    conDirty = true
-end)
-conButton("COPIAR", -126, 56, nil, function()
-    if setclipboard then pcall(setclipboard, table.concat(LOGS, "\n")) end
-    clog("CONSOLE", "copiado para a área de transferência")
-end)
-conButton("FECHAR", -66, 58, C.danger, function()
-    con.Visible = false
-    S.conOpen = false
-    save()
-end)
-
+step()
 ----------------------------------------------------------------
 -- FECHAR E ARRASTAR
 ----------------------------------------------------------------
@@ -1403,23 +1289,6 @@ closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 13
 closeBtn.Parent = header
 corner(closeBtn, 7)
-local logBtn = Instance.new("TextButton")
-logBtn.Size = UDim2.fromOffset(44, 26)
-logBtn.Position = UDim2.new(1, -84, 0.5, -13)
-logBtn.BackgroundColor3 = C.item
-logBtn.Text = "LOG"
-logBtn.TextColor3 = C.text
-logBtn.Font = Enum.Font.GothamBold
-logBtn.TextSize = 11
-logBtn.Parent = header
-corner(logBtn, 7)
-connect(logBtn.MouseButton1Click, function()
-    con.Visible = not con.Visible
-    S.conOpen = con.Visible
-    if con.Visible then UI.pushLog() end
-    save()
-end)
-
 local confirmUntil = 0
 connect(closeBtn.MouseButton1Click, function()
     if os.clock() < confirmUntil then unload() return end
@@ -1456,8 +1325,8 @@ local function draggable(handle, frame, kx, ky)
     end)
 end
 draggable(header, win, "winX", "winY")
-draggable(conHeader, con, "conX", "conY")
 
+step()
 ----------------------------------------------------------------
 -- LOOPS
 ----------------------------------------------------------------
@@ -1508,5 +1377,5 @@ task.spawn(function()
         task.wait(2)
     end
 end)
-if S.hunting then task.spawn(hunt) end
+if S.hunting then task.delay(2, hunt) end
 print("[RX WEATHER] " .. VERSION .. " carregado")
