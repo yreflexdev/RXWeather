@@ -6,7 +6,35 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v4.1"
+local VERSION = "v4.2"
+
+----------------------------------------------------------------
+-- CONTA BLOQUEADA (Reflex_R7): primeira coisa de todas.
+-- Nao carrega, nao mexe no grafico; deixa o FPS em 120 e fecha o que estiver aberto.
+----------------------------------------------------------------
+do
+    local Pl = game:GetService("Players")
+    local lp = Pl.LocalPlayer
+    local t0 = os.clock()
+    while not lp and os.clock() - t0 < 30 do
+        task.wait()
+        lp = Pl.LocalPlayer
+    end
+    if lp and lp.Name:lower() == "reflex_r7" then
+        pcall(function()
+            local g = getgenv and getgenv()
+            if g and g.RXW_Unload then g.RXW_Unload() end
+        end)
+        pcall(function()
+            local pg = lp:FindFirstChildOfClass("PlayerGui")
+            local old = pg and pg:FindFirstChild("RXWeather")
+            if old then old:Destroy() end
+        end)
+        pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
+        pcall(function() if setfpscap then setfpscap(120) end end)
+        return
+    end
+end
 
 ----------------------------------------------------------------
 -- ANTES DE TUDO: alivia o PC enquanto o jogo carrega (varios Roblox abrindo juntos)
@@ -29,20 +57,6 @@ end
 local playerGui = player:WaitForChild("PlayerGui", 30)
 if not playerGui then return end
 
--- contas que NAO carregam o script: so descarregam o que estiver aberto
-local BLOCKED = {reflex_r7 = true}
-if BLOCKED[player.Name:lower()] then
-    pcall(function()
-        local g = getgenv and getgenv()
-        if g and g.RXW_Unload then g.RXW_Unload() end
-    end)
-    pcall(function()
-        local old = playerGui:FindFirstChild("RXWeather")
-        if old then old:Destroy() end
-    end)
-    pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
-    return
-end
 
 -- uma copia por servidor: se ja tem a janela desta versao aberta aqui, nao abre outra
 do
