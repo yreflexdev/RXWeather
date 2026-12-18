@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.3"
+local VERSION = "v3.4"
 
 ----------------------------------------------------------------
 -- INICIO RAPIDO: so espera o basico do jogo existir
@@ -91,8 +91,6 @@ pcall(function()
     if type(mem) == "table" and (tonumber(mem.savedAt) or 0) > (tonumber(S.savedAt) or 0) then load(mem) end
 end)
 
-if (tonumber(S.parallel) or 2) > 3 and not S.parFix then S.parallel = 2 end
-S.parFix = true
 
 local function save()
     S.savedAt = os.time()
@@ -312,12 +310,22 @@ end
 ----------------------------------------------------------------
 -- RESERVA DE SERVIDORES: varios pedidos da lista ao mesmo tempo (paginas diferentes),
 -- e o resultado fica guardado para a proxima troca ser instantanea
+-- ===== VARREDURA DE SERVIDORES =====
+-- Percorre a lista INTEIRA de servidores publicos (pagina por pagina, 100 por pedido),
+-- no ritmo maximo que a API deixa: acelera enquanto da certo e freia quando ela limita.
+-- Cada servidor guarda quantos jogadores tem; so entra em quem tem vaga.
 local pool = {}          -- [JobId] = {t = quando viu, playing, max}
-local cursorBank = {}    -- paginas seguintes que ja conhecemos (para pedir em paralelo)
-local fetching = 0
-local apiCooldown = 0    -- a API limitou: espera ate esse os.clock()
-local apiBackoff = 5
 local tried = {}         -- servidores que ja tentou entrar nesta sessao
+local crawl = {
+    interval = 1.0,      -- tempo entre pedidos (ajusta sozinho)
+    cursor = nil,        -- proxima pagina
+    sort = "Asc",
+    pages = 0,           -- paginas lidas nesta volta
+    laps = 0,            -- voltas completas na lista
+    requests = 0, limited = 0,
+    cooldownUntil = 0,
+    lastOk = 0,
+}
 
 -- baixa um link: HttpGet do jogo; se falhar, pelo request() do executor
 local function httpGet(url)
@@ -331,104 +339,125 @@ local function httpGet(url)
     return nil, tostring(body)
 end
 
-local function fetchPage(sort, cursor)
-    local url = string.format(
-        "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true%s",
-        game.PlaceId, sort, cursor and ("&cursor=" .. cursor) or "")
-    local body, err = httpGet(url)
-    if not body then
-        clog("LISTA", "falhou (" .. sort .. "): " .. tostring(err))
-        return
-    end
-    local ok2, data = pcall(function() return Http:JSONDecode(body) end)
-    if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then
-        -- {"errors":[{"code":0,...}]} = muitos pedidos (limite da API): espera e dobra a espera
-        apiCooldown = os.clock() + apiBackoff
-        clog("LISTA", string.format("API limitou os pedidos, pausa de %ds", apiBackoff))
-        apiBackoff = math.min(60, apiBackoff * 2)
-        return
-    end
-    apiBackoff = 5
-    clog("LISTA", string.format("%s%s: %d servidores", sort, cursor and " (pág. seguinte)" or "", #data.data))
-    local now = os.clock()
-    for _, sv in ipairs(data.data) do
-        if type(sv.id) == "string" then
-            pool[sv.id] = {t = now, playing = tonumber(sv.playing) or 0, max = tonumber(sv.maxPlayers) or 0}
-        end
-    end
-    if type(data.nextPageCursor) == "string" and #cursorBank < 60 then
-        table.insert(cursorBank, {sort = sort, cursor = data.nextPageCursor})
-    end
-end
-
--- dispara ate S.parallel pedidos de uma vez
-local function refreshPool()
-    if fetching > 0 or os.clock() < apiCooldown then return end
-    local jobs = {{sort = "Asc"}, {sort = "Desc"}}
-    local n = math.max(1, math.floor(tonumber(S.parallel) or 2))
-    while #jobs < n and #cursorBank > 0 do
-        table.insert(jobs, table.remove(cursorBank, math.random(1, #cursorBank)))
-    end
-    for _, jb in ipairs(jobs) do
-        fetching += 1
-        task.spawn(function()
-            pcall(fetchPage, jb.sort, jb.cursor)
-            fetching -= 1
-        end)
-    end
-end
-
--- melhor servidor da reserva (o mais vazio dentro das regras; nunca o atual/cache/ja tentado)
-local lastWhy = ""
-local function bestFromPool()
-    local now = os.clock()
-    local best, bestP, loose, looseP
-    local why = {velho = 0, atual = 0, cache = 0, tentado = 0, cheio = 0, poucasVagas = 0}
+local function poolStats()
+    local total, free, now = 0, 0, os.clock()
     for id, sv in pairs(pool) do
         if now - sv.t > 300 then
             pool[id] = nil
-            why.velho += 1
-        elseif id == game.JobId then why.atual += 1
+        else
+            total += 1
+            if sv.max <= 0 or sv.playing < sv.max then free += 1 end
+        end
+    end
+    return total, free
+end
+
+-- um pedido: devolve true (ok), false (limitado) ou nil (erro)
+local function fetchNext()
+    local url = string.format(
+        "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true%s",
+        game.PlaceId, crawl.sort, crawl.cursor and ("&cursor=" .. crawl.cursor) or "")
+    crawl.requests += 1
+    local body, err = httpGet(url)
+    if not body then
+        clog("LISTA", "falhou: " .. tostring(err))
+        return nil
+    end
+    local ok2, data = pcall(function() return Http:JSONDecode(body) end)
+    if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then
+        return false -- {"errors":[{"code":0}]} = limite da API
+    end
+    local now = os.clock()
+    local free = 0
+    for _, sv in ipairs(data.data) do
+        if type(sv.id) == "string" then
+            local p, m = tonumber(sv.playing) or 0, tonumber(sv.maxPlayers) or 0
+            pool[sv.id] = {t = now, playing = p, max = m}
+            if m <= 0 or p < m then free += 1 end
+        end
+    end
+    crawl.pages += 1
+    local total, freeAll = poolStats()
+    clog("LISTA", string.format("pág. %d: %d servidores (%d com vaga)  •  reserva %d (%d com vaga)",
+        crawl.pages, #data.data, free, total, freeAll))
+    if type(data.nextPageCursor) == "string" then
+        crawl.cursor = data.nextPageCursor
+    else
+        -- chegou no fim da lista: comeca de novo (alterna a ordem)
+        crawl.laps += 1
+        clog("LISTA", string.format("lista completa lida (%d páginas)", crawl.pages))
+        crawl.cursor, crawl.pages = nil, 0
+        crawl.sort = crawl.sort == "Asc" and "Desc" or "Asc"
+    end
+    return true
+end
+
+-- quanto mais servidores livres ja tem na reserva, mais devagar varre (economiza o limite)
+local function wantMore()
+    local _, free = poolStats()
+    return free < 400 or os.clock() - crawl.lastOk > 60
+end
+
+task.spawn(function()
+    while not unloaded do
+        if os.clock() >= crawl.cooldownUntil and wantMore() then
+            local r = fetchNext()
+            if r == true then
+                crawl.lastOk = os.clock()
+                crawl.interval = math.max(0.4, crawl.interval * 0.9) -- deu certo: acelera
+            elseif r == false then
+                crawl.limited += 1
+                local pause = math.min(60, 4 * crawl.limited)
+                crawl.cooldownUntil = os.clock() + pause
+                crawl.interval = math.min(5, crawl.interval * 1.6) -- limitou: freia
+                clog("LISTA", string.format("API limitou, pausa de %ds (ritmo agora %.1fs por pedido)",
+                    pause, crawl.interval))
+            end
+            if r == true then crawl.limited = math.max(0, crawl.limited - 1) end
+        end
+        task.wait(crawl.interval)
+    end
+end)
+
+-- melhor servidor da reserva: o que tem mais vagas (nunca o atual/cache/ja tentado)
+local lastWhy = ""
+local function bestFromPool()
+    local best, bestFree, loose, looseFree
+    local why = {cache = 0, tentado = 0, cheio = 0, poucasVagas = 0}
+    poolStats() -- limpa os velhos
+    for id, sv in pairs(pool) do
+        if id == game.JobId then
         elseif S.servers[id] then why.cache += 1
         elseif tried[id] then why.tentado += 1
-        elseif sv.max > 0 and sv.playing >= sv.max then why.cheio += 1
         else
             local free = (sv.max > 0) and (sv.max - sv.playing) or 99
-            if free >= S.minFree then
-                if not bestP or sv.playing < bestP then best, bestP = id, sv.playing end
+            if free <= 0 then
+                why.cheio += 1
+            elseif free >= S.minFree then
+                if not bestFree or free > bestFree then best, bestFree = id, free end
             else
                 why.poucasVagas += 1
-                if not looseP or sv.playing < looseP then loose, looseP = id, sv.playing end
+                if not looseFree or free > looseFree then loose, looseFree = id, free end
             end
         end
     end
     lastWhy = string.format("descartados: cache %d, já tentados %d, cheios %d, poucas vagas %d",
         why.cache, why.tentado, why.cheio, why.poucasVagas)
-    -- nenhum com as vagas pedidas: usa o melhor com pelo menos 1 vaga
-    return best or loose
-end
-
-local function poolSize()
-    local n = 0
-    for _ in pairs(pool) do n += 1 end
-    return n
+    return best or loose, (best and bestFree) or looseFree
 end
 
 local function pickServer()
     cleanCache()
-    local id = bestFromPool()
-    if id then
-        clog("RESERVA", "escolhido " .. id .. " (" .. lastWhy .. ")")
-        if poolSize() < 30 then task.spawn(refreshPool) end
-        return id
-    end
-    refreshPool()
     local t0 = os.clock()
-    repeat
-        task.wait(0.1)
-        id = bestFromPool()
-    until id or (fetching == 0 and os.clock() - t0 > 0.5) or os.clock() - t0 > 10
-    clog("RESERVA", string.format("%d na reserva, escolhido: %s (%s)", poolSize(), tostring(id), lastWhy))
+    local id, free = bestFromPool()
+    -- reserva vazia: espera a varredura trazer servidores (ate 20s)
+    while not id and os.clock() - t0 < 20 and not unloaded do
+        task.wait(0.5)
+        id, free = bestFromPool()
+    end
+    local total, freeAll = poolStats()
+    clog("RESERVA", string.format("escolhido: %s (%s vagas)  •  reserva %d (%d com vaga)  •  %s",
+        tostring(id), tostring(free), total, freeAll, lastWhy))
     return id
 end
 
@@ -762,7 +791,6 @@ num("Esperar o clima no máximo (s)", "Se o clima não aparecer, troca depois di
 num("Esperar depois do clima (s)", "Tempo para o texto do clima firmar", "settle", 0.5)
 num("Pausa antes de trocar (s)", "Espera extra antes de cada troca", "hopDelay", 1)
 num("Vagas livres mínimas", "Só entra em servidor com essas vagas", "minFree", 1)
-num("Pedidos ao mesmo tempo", "Quantas listas de servidores pede de uma vez", "parallel", 1)
 num("Intervalo entre trocas (s)", "Menor = mais rápido (muito baixo o Roblox recusa)", "hopGap", 1)
 bigButton("TROCAR DE SERVIDOR AGORA", nil, function() hop(true) end)
 
@@ -1138,7 +1166,9 @@ task.spawn(function()
     while not unloaded do
         pcall(function()
             local w = readWeather()
-            statusBox.Text = string.format("Clima aqui: %s\nProcurado: %s\n%s", w or "carregando...", S.target, UI.msg)
+            local total, free = poolStats()
+            statusBox.Text = string.format("Clima aqui: %s\nProcurado: %s\nReserva: %d servidores (%d com vaga)  •  %.1fs/pedido\n%s",
+                w or "carregando...", S.target, total, free, crawl.interval, UI.msg)
             n += 1
             if n % 30 == 0 then -- a cada ~30s apaga os vencidos e atualiza os tempos
                 if cleanCache() > 0 then save() end
@@ -1150,6 +1180,5 @@ task.spawn(function()
 end)
 
 clog("INICIO", VERSION .. " carregado no servidor " .. game.JobId)
-task.spawn(refreshPool) -- reserva pronta antes da primeira troca
 if S.hunting then task.spawn(hunt) end
 print("[RX WEATHER] " .. VERSION .. " carregado")
