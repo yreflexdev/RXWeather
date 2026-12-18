@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.0"
+local VERSION = "v3.1"
 
 ----------------------------------------------------------------
 -- INICIO RAPIDO: so espera o basico do jogo existir
@@ -51,6 +51,8 @@ local S = {
     settle = 2,          -- depois que o clima aparece, espera isso antes de decidir (s)
     hopDelay = 0,        -- pausa antes de cada troca (s)
     minFree = 2,         -- vagas livres minimas no servidor escolhido
+    parallel = 10,       -- pedidos de lista de servidores ao mesmo tempo
+    hopGap = 3,          -- intervalo minimo entre trocas (s)
     expireMin = 30,      -- apaga servidores do cache depois de X minutos (0 = nunca)
     onlyTarget = false,  -- lista mostra so servidores com o clima procurado
     onFound = true,      -- Discord quando achar
@@ -232,8 +234,9 @@ local function safeTeleport(placeId, jobId)
     for _, t in ipairs(teleTimes) do if now - t < 60 then table.insert(recent, t) end end
     teleTimes = recent
     local waitFor = 0
-    if #recent >= 6 then waitFor = 60 - (now - recent[1]) end
-    if recent[#recent] and now - recent[#recent] < 8 then waitFor = math.max(waitFor, 8 - (now - recent[#recent])) end
+    if #recent >= 12 then waitFor = 60 - (now - recent[1]) end
+    local gap = math.max(0, tonumber(S.hopGap) or 3)
+    if recent[#recent] and now - recent[#recent] < gap then waitFor = math.max(waitFor, gap - (now - recent[#recent])) end
     if waitFor > 0 then
         setStatus(string.format("Esperando %.0fs para trocar (limite do Roblox)", waitFor))
         task.wait(waitFor)
@@ -265,33 +268,79 @@ end
 ----------------------------------------------------------------
 -- TROCAR DE SERVIDOR (pula os que estao no cache)
 ----------------------------------------------------------------
-local pickFails = 0
+-- RESERVA DE SERVIDORES: varios pedidos da lista ao mesmo tempo (paginas diferentes),
+-- e o resultado fica guardado para a proxima troca ser instantanea
+local pool = {}          -- [JobId] = {t = quando viu, playing, max}
+local cursorBank = {}    -- paginas seguintes que ja conhecemos (para pedir em paralelo)
+local fetching = 0
+local tried = {}         -- servidores que ja tentou entrar nesta sessao
+
+local function fetchPage(sort, cursor)
+    local url = string.format(
+        "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true%s",
+        game.PlaceId, sort, cursor and ("&cursor=" .. cursor) or "")
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if not ok or type(body) ~= "string" then return end
+    local ok2, data = pcall(function() return Http:JSONDecode(body) end)
+    if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then return end
+    local now = os.clock()
+    for _, sv in ipairs(data.data) do
+        if type(sv.id) == "string" then
+            pool[sv.id] = {t = now, playing = tonumber(sv.playing) or 0, max = tonumber(sv.maxPlayers) or 0}
+        end
+    end
+    if type(data.nextPageCursor) == "string" and #cursorBank < 60 then
+        table.insert(cursorBank, {sort = sort, cursor = data.nextPageCursor})
+    end
+end
+
+-- dispara ate S.parallel pedidos de uma vez
+local function refreshPool()
+    if fetching > 0 then return end
+    local jobs = {{sort = "Asc"}, {sort = "Desc"}}
+    local n = math.max(1, math.floor(tonumber(S.parallel) or 10))
+    while #jobs < n and #cursorBank > 0 do
+        table.insert(jobs, table.remove(cursorBank, math.random(1, #cursorBank)))
+    end
+    for _, jb in ipairs(jobs) do
+        fetching += 1
+        task.spawn(function()
+            pcall(fetchPage, jb.sort, jb.cursor)
+            fetching -= 1
+        end)
+    end
+end
+
+-- melhor servidor da reserva (o mais vazio dentro das regras; nunca o atual/cache/ja tentado)
+local function bestFromPool()
+    local now = os.clock()
+    local best, bestP
+    for id, sv in pairs(pool) do
+        if now - sv.t > 120 then
+            pool[id] = nil -- informacao velha
+        elseif id ~= game.JobId and not S.servers[id] and not tried[id]
+            and sv.playing <= sv.max - S.minFree then
+            if not bestP or sv.playing < bestP then best, bestP = id, sv.playing end
+        end
+    end
+    return best
+end
+
 local function pickServer()
     cleanCache()
-    local cursor, options = nil, {}
-    for _ = 1, 5 do
-        local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100%s",
-            game.PlaceId, math.random() < 0.5 and "Asc" or "Desc", cursor and ("&cursor=" .. cursor) or "")
-        local ok, body = pcall(function() return game:HttpGet(url) end)
-        if not ok then
-            pickFails += 1
-            task.wait(math.min(30, 3 * pickFails))
-            break
-        end
-        pickFails = 0
-        local ok2, data = pcall(function() return Http:JSONDecode(body) end)
-        if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then break end
-        for _, sv in ipairs(data.data) do
-            if sv.id ~= game.JobId and not S.servers[sv.id]
-                and (tonumber(sv.playing) or 0) <= (tonumber(sv.maxPlayers) or 0) - S.minFree then
-                table.insert(options, sv.id)
-            end
-        end
-        if #options >= 15 or not data.nextPageCursor then break end
-        cursor = data.nextPageCursor
+    local id = bestFromPool()
+    if id then
+        -- ja pede mais em segundo plano para a proxima troca
+        task.spawn(refreshPool)
+        return id
     end
-    if #options == 0 then return nil end
-    return options[math.random(1, #options)]
+    refreshPool()
+    local t0 = os.clock()
+    repeat
+        task.wait(0.1)
+        id = bestFromPool()
+    until id or (fetching == 0 and os.clock() - t0 > 0.5) or os.clock() - t0 > 10
+    return id
 end
 
 local hopping = false
@@ -303,13 +352,14 @@ local function hop(manual)
         local id = pickServer()
         if not id then
             setStatus("Nenhum servidor novo livre (tentativa " .. attempt .. ")")
-            task.wait(5)
+            task.wait(3)
         else
             if S.hopDelay > 0 then task.wait(S.hopDelay) end
+            tried[id] = true
+            pool[id] = nil
             setStatus("Trocando para " .. id:sub(1, 8) .. "...")
             if safeTeleport(game.PlaceId, id) then break end
             remember(id, "não entrou", false) -- nao tenta esse de novo agora
-            task.wait(2)
         end
         if not S.hunting and not manual then break end
     end
@@ -621,6 +671,8 @@ num("Esperar o clima no máximo (s)", "Se o clima não aparecer, troca depois di
 num("Esperar depois do clima (s)", "Tempo para o texto do clima firmar", "settle", 0.5)
 num("Pausa antes de trocar (s)", "Espera extra antes de cada troca", "hopDelay", 1)
 num("Vagas livres mínimas", "Só entra em servidor com essas vagas", "minFree", 1)
+num("Pedidos ao mesmo tempo", "Quantas listas de servidores pede de uma vez", "parallel", 1)
+num("Intervalo entre trocas (s)", "Menor = mais rápido (muito baixo o Roblox recusa)", "hopGap", 1)
 bigButton("TROCAR DE SERVIDOR AGORA", nil, function() hop(true) end)
 
 section("DISCORD", "O link do webhook fica fixo no script.")
@@ -830,5 +882,6 @@ task.spawn(function()
     end
 end)
 
+task.spawn(refreshPool) -- reserva pronta antes da primeira troca
 if S.hunting then task.spawn(hunt) end
 print("[RX WEATHER] " .. VERSION .. " carregado")
