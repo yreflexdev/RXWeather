@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXHub/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV" -- cole aqui: "https://discord.com/api/webhooks/..."
-local VERSION = "v1.0"
+local VERSION = "v1.1"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -28,6 +28,20 @@ do
     end
 end
 
+-- carregamento aos poucos: cada etapa grava no RXWeather_log.txt e espera um pouco
+local LOG = ""
+local function log(msg)
+    LOG = LOG .. os.date("%H:%M:%S") .. "  " .. msg .. "\n"
+    print("[RX WEATHER] " .. msg)
+    if writefile then pcall(writefile, "RXWeather_log.txt", LOG) end
+end
+local function step(name)
+    log("carregando: " .. name)
+    task.wait(0.25)
+end
+log("iniciando " .. "RX WEATHER")
+task.wait(1)
+
 -- nao roda duas vezes no mesmo servidor (fila do teleporte + autoexec)
 local genv = {}
 pcall(function()
@@ -41,6 +55,7 @@ if genv.RXW_Unload then
     pcall(genv.RXW_Unload)
 end
 
+step("1/12 servicos e estado")
 ----------------------------------------------------------------
 -- SERVICOS E ESTADO
 ----------------------------------------------------------------
@@ -95,6 +110,7 @@ local function setStatus(text)
     if UI.status then UI.status.Text = text end
 end
 
+step("2/12 leitura do clima")
 ----------------------------------------------------------------
 -- CLIMA: texto no topo da tela do jogo (AboveTopStrip.Stats.*.Weather)
 ----------------------------------------------------------------
@@ -121,6 +137,7 @@ local function isTarget(weather)
     return weather ~= nil and S.target ~= "" and weather:lower():find(S.target:lower(), 1, true) ~= nil
 end
 
+step("3/12 auto executar")
 ----------------------------------------------------------------
 -- AUTO EXECUTAR (queue_on_teleport)
 ----------------------------------------------------------------
@@ -131,7 +148,7 @@ local function queueFn()
 end
 
 local function queueSelf(force)
-    if queued or not (S.autoExec or force) then return queued end
+    if queued or not S.autoExec then return queued end
     local q = queueFn()
     if not q then return false end
     local src
@@ -159,16 +176,15 @@ local function queueSelf(force)
         " else warn('[RX WEATHER] nao baixou o script') end",
         "end)",
     }, "\n")
+    log("fila do proximo servidor")
     queued = pcall(q, code)
     return queued
 end
 
-connect(player.OnTeleport, function(state)
-    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
-        queueSelf()
-    end
-end)
+-- a fila e feita so na hora de trocar de servidor (botao/procura/entrar),
+-- sem ficar escutando o teleporte o tempo todo
 
+step("4/12 webhook")
 ----------------------------------------------------------------
 -- WEBHOOK (Discord)
 ----------------------------------------------------------------
@@ -229,6 +245,7 @@ local function sendWebhook(title, color, weather)
     return false
 end
 
+step("5/12 entrar em servidor")
 ----------------------------------------------------------------
 -- ENTRAR EM SERVIDOR (JobId, codigo do webhook ou link)
 ----------------------------------------------------------------
@@ -265,6 +282,7 @@ connect(TeleportService.TeleportInitFailed, function(plr, result, msg)
     end
 end)
 
+step("6/12 trocar de servidor")
 ----------------------------------------------------------------
 -- TROCAR DE SERVIDOR (servidores publicos que ainda nao visitou)
 ----------------------------------------------------------------
@@ -317,6 +335,7 @@ local function hop(manual)
     hopping = false
 end
 
+step("7/12 procura")
 ----------------------------------------------------------------
 -- PROCURA
 ----------------------------------------------------------------
@@ -388,6 +407,7 @@ local function hunt()
     running = false
 end
 
+step("8/12 janela")
 ----------------------------------------------------------------
 -- TELA
 ----------------------------------------------------------------
@@ -617,6 +637,7 @@ local function button(text, color, callback)
     return b
 end
 
+step("9/12 painel: clima e procura")
 -- conteudo
 section("CLIMA")
 UI.now = info("Clima aqui: ...", C.text)
@@ -647,6 +668,7 @@ button("LIMPAR SERVIDORES VISITADOS", C.danger, function()
     if UI.refresh then UI.refresh() end
 end)
 
+step("10/12 painel: discord e servidores")
 section("DISCORD")
 info(WEBHOOK_URL ~= "" and "Webhook: configurado no script" or
     "Webhook: sem link (coloque em WEBHOOK_URL no começo do script)", WEBHOOK_URL ~= "" and C.on or C.danger)
@@ -674,6 +696,7 @@ button("COPIAR CÓDIGO DESTE SERVIDOR", nil, function()
     if setclipboard then pcall(setclipboard, joinCode()) setStatus("Código copiado") end
 end)
 
+step("11/12 painel: auto executar e listas")
 section("AUTO EXECUTAR")
 toggle("Executar de novo ao trocar de servidor", S.autoExec, function(v) S.autoExec = v save() end)
 input("Esperar no servidor novo (s)", S.execDelay, function(t, box)
@@ -707,6 +730,7 @@ function UI.refresh()
 end
 UI.refresh()
 
+step("12/12 botoes e minimizar")
 -- botoes do topo: X fecha (2 cliques), - minimiza para um quadradinho
 local function unload()
     if unloaded then return end
@@ -787,6 +811,7 @@ if S.hunting then minimize() end
 -- LOOP DO PAINEL + CONTINUA A PROCURA DEPOIS DO TELEPORTE
 ----------------------------------------------------------------
 task.spawn(function()
+    task.wait(3)
     while not unloaded do
         UI.now.Text = "Clima aqui: " .. (readWeather() or "não detectado") .. "   •   procurado: " .. S.target
         task.wait(2)
@@ -797,4 +822,4 @@ if S.hunting then
     task.delay(3, hunt)
 end
 
-print("[RX WEATHER] " .. VERSION .. " carregado")
+log(VERSION .. " carregado")
