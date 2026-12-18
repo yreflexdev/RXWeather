@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v2.2"
+local VERSION = "v2.3"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -923,6 +923,14 @@ task.delay(5, function()
     local ok, src = pcall(function() return game:HttpGet(SCRIPT_URL .. "?t=" .. tostring(tick())) end)
     if ok and type(src) == "string" and src:find("RX WEATHER", 1, true) then
         pcall(writefile, CACHE, src)
+        -- auto atualizar: se o GitHub tem outra versao, roda ela no lugar desta
+        local remote = src:match('local VERSION = "([^"]+)"')
+        local function vnum(v) return tonumber((v or ""):match("([%d%.]+)")) or 0 end
+        if remote and vnum(remote) > vnum(VERSION) then
+            log("versão nova no GitHub (" .. remote .. "), atualizando...")
+            local f = loadstring(src)
+            if f then task.spawn(f) end
+        end
     end
 end)
 
