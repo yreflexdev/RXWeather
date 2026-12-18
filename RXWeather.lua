@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v4.0"
+local VERSION = "v4.1"
 
 ----------------------------------------------------------------
 -- ANTES DE TUDO: alivia o PC enquanto o jogo carrega (varios Roblox abrindo juntos)
@@ -63,22 +63,26 @@ local function lockNow() return DateTime.now().UnixTimestampMillis / 1000 end
 do
     local Hs = game:GetService("HttpService")
     task.wait((player.UserId % 5) * 0.4 + math.random() * 1.2) -- espalha a primeira olhada
-    local t0 = os.clock()
-    while os.clock() - t0 < 90 do
-        local busy = false
+    local me = tostring(player.UserId)
+    local function lockOwner()
+        local owner
         pcall(function()
             local d = Hs:JSONDecode(readfile(LOCK_FILE))
-            if type(d) == "table" and tostring(d.uid) ~= tostring(player.UserId)
-                and lockNow() - (tonumber(d.t) or 0) < 25 then
-                busy = true
-            end
+            if type(d) == "table" and lockNow() - (tonumber(d.t) or 0) < 25 then owner = tostring(d.uid) end
         end)
-        if not busy then break end
+        return owner
+    end
+    local t0 = os.clock()
+    while writefile and readfile and os.clock() - t0 < 90 do
+        local owner = lockOwner()
+        if not owner or owner == "" or owner == me then
+            -- pega a vez e confere depois de um instante (os dois podem ter pego juntos)
+            pcall(function() writefile(LOCK_FILE, Hs:JSONEncode({uid = me, t = lockNow()})) end)
+            task.wait(0.6 + math.random() * 0.6)
+            if lockOwner() == me then break end
+        end
         task.wait(1 + math.random())
     end
-    pcall(function()
-        writefile(LOCK_FILE, Hs:JSONEncode({uid = tostring(player.UserId), t = lockNow()}))
-    end)
     -- espera mais um pouco: o jogo deste Roblox termina de assentar
     task.wait(2)
 end
@@ -113,6 +117,7 @@ local S = {
     hopGap = 3,          -- intervalo minimo entre trocas (s)
     expireMin = 30,      -- apaga servidores do cache depois de X minutos (0 = nunca)
     onlyTarget = false,  -- lista mostra so servidores com o clima procurado
+    teamMode = true,     -- modo equipe (varias contas dividem os servidores)
     noRender = true,     -- nao desenha o mundo 3D (a interface continua)
     fpsCap = 10,         -- limite de FPS (0 = sem limite)
     fpsFix = false,
@@ -242,17 +247,24 @@ local function cleanCache()
 end
 
 ----------------------------------------------------------------
--- EQUIPE: varias contas (varios Roblox) trabalhando juntas
--- Cada conta grava RXTeam_<id>.json na pasta workspace do Xeno (o mesmo para todas):
--- servidor atual, para qual servidor esta indo, estado e o cache dela.
--- Todas leem os arquivos das outras: ninguem entra no servidor de outra conta,
--- nem no que outra esta indo, nem no que esta no cache de qualquer uma.
--- So UMA conta (a lider) pede a lista de servidores; as outras usam a reserva dela.
+-- MODO EQUIPE: varias contas (varios Roblox) trabalhando juntas
+--
+-- 1) DIVISAO FIXA DOS SERVIDORES: cada servidor tem um "dono" calculado pelo proprio
+--    JobId (hash % numero de contas). A conta 1 so entra nos servidores dela, a conta 2
+--    so nos dela... Assim duas contas NUNCA escolhem o mesmo servidor, nem se as duas
+--    decidirem no mesmo instante (nao depende de uma avisar a outra a tempo).
+-- 2) A lista de contas so muda devagar (uma conta conta como "na equipe" por 3 min
+--    depois do ultimo sinal), para a divisao nao ficar mudando durante os teleportes.
+-- 3) Sinal leve a cada 3s (RXTeam_<id>.json: servidor atual, destino, estado).
+--    O cache de cada conta fica em outro arquivo (RXCache_<id>.json), gravado so quando
+--    muda e lido a cada 10s - menos arquivo pesado sendo lido e escrito o tempo todo.
+-- 4) So a conta lider pede a lista de servidores (economiza o limite da API).
 ----------------------------------------------------------------
-local Team = {me = tostring(player.UserId), members = {}, claim = "", claimAt = 0,
-    state = "parado", weather = "?"}
-local TEAM_PREFIX, TEAM_INDEX = "RXTeam_", "RXTeam_index.json"
-local ALIVE = 20 -- segundos sem sinal = conta parada
+local Team = {me = tostring(player.UserId), members = {}, caches = {}, claim = "", claimAt = 0,
+    state = "parado", weather = "?", roster = {}, index = 1}
+local TEAM_PREFIX, CACHE_PREFIX = "RXTeam_", "RXCache_"
+local ALIVE = 25        -- sem sinal ha mais que isso = parada (para lider/ocupado)
+local ROSTER_KEEP = 180 -- continua na divisao por ate 3 min sem sinal (teleporte/carregamento)
 
 local function readJson(path)
     local ok, raw = pcall(readfile, path)
@@ -261,7 +273,7 @@ local function readJson(path)
     return ok2 and d or nil
 end
 
-function Team.ids()
+local function teamIds()
     local ids = {[Team.me] = true}
     pcall(function()
         for _, p in ipairs(listfiles("")) do
@@ -269,45 +281,90 @@ function Team.ids()
             if id then ids[id] = true end
         end
     end)
-    local idx = readJson(TEAM_INDEX)
-    local changed = type(idx) ~= "table"
-    idx = type(idx) == "table" and idx or {}
-    for _, id in ipairs(idx) do ids[tostring(id)] = true end
-    if not table.find(idx, Team.me) then
-        table.insert(idx, Team.me)
-        changed = true
-    end
-    if changed and writefile then pcall(writefile, TEAM_INDEX, Http:JSONEncode(idx)) end
+    for id in pairs(Team.members) do ids[id] = true end
     return ids
 end
 
+-- sinal leve
 function Team.write()
     if not writefile then return end
     local data = {uid = Team.me, name = player.Name, job = game.JobId, claim = Team.claim,
         claimAt = Team.claimAt, state = Team.state, weather = Team.weather, at = os.time(),
-        servers = S.servers, tomb = S.tomb, clearedAt = S.clearedAt, version = VERSION}
+        team = S.teamMode, version = VERSION}
     pcall(function() writefile(TEAM_PREFIX .. Team.me .. ".json", Http:JSONEncode(data)) end)
 end
 
+-- cache desta conta (so quando muda)
+local cacheSaveQueued = false
+function Team.writeCache()
+    if cacheSaveQueued or not writefile then return end
+    cacheSaveQueued = true
+    task.delay(2, function()
+        cacheSaveQueued = false
+        pcall(function()
+            writefile(CACHE_PREFIX .. Team.me .. ".json", Http:JSONEncode(
+                {servers = S.servers, tomb = S.tomb, clearedAt = S.clearedAt, at = os.time()}))
+        end)
+    end)
+end
+
+-- divisao: lista ordenada das contas da equipe
+local function rebuildRoster()
+    local list = {Team.me}
+    for id, d in pairs(Team.members) do
+        if d.team ~= false and os.time() - (tonumber(d.at) or 0) < ROSTER_KEEP then
+            table.insert(list, id)
+        end
+    end
+    table.sort(list, function(a, b) return tonumber(a) < tonumber(b) end)
+    Team.roster = list
+    Team.index = table.find(list, Team.me) or 1
+end
+
 function Team.read()
-    local members = {}
-    for id in pairs(Team.ids()) do
+    for id in pairs(teamIds()) do
         if id ~= Team.me then
             local d = readJson(TEAM_PREFIX .. id .. ".json")
             if type(d) == "table" and os.time() - (tonumber(d.at) or 0) < 3600 then
                 d.alive = os.time() - (tonumber(d.at) or 0) < ALIVE
-                members[id] = d
+                Team.members[id] = d
+            else
+                Team.members[id] = nil
             end
         end
     end
-    Team.members = members
+    rebuildRoster()
 end
 
--- lider = conta ativa com o menor id (ela e quem pede a lista de servidores)
+function Team.readCaches()
+    for id in pairs(Team.members) do
+        local d = readJson(CACHE_PREFIX .. id .. ".json")
+        if type(d) == "table" then Team.caches[id] = d end
+    end
+end
+
+function Team.count()
+    return S.teamMode and #Team.roster or 1
+end
+
+-- dono do servidor pela divisao (numero da conta 1..N)
+local function hashJob(job)
+    local h = 0
+    for i = 1, #job do h = (h * 31 + job:byte(i)) % 2147483647 end
+    return h
+end
+function Team.mine(job)
+    local n = Team.count()
+    if n <= 1 then return true end
+    return (hashJob(job) % n) + 1 == Team.index
+end
+
+-- lider = menor id da equipe que esta ativo
 function Team.leader()
+    if not S.teamMode then return Team.me end
     local best = Team.me
     for id, d in pairs(Team.members) do
-        if d.alive and tonumber(id) < tonumber(best) then best = id end
+        if d.alive and d.team ~= false and tonumber(id) < tonumber(best) then best = id end
     end
     return best
 end
@@ -315,10 +372,11 @@ function Team.isLeader() return Team.leader() == Team.me end
 
 -- outra conta esta neste servidor ou indo para ele?
 function Team.busy(job)
+    if not S.teamMode then return false end
     for _, d in pairs(Team.members) do
-        if d.alive then
+        if os.time() - (tonumber(d.at) or 0) < ROSTER_KEEP then
             if d.job == job then return true, d.name end
-            if d.claim == job and os.time() - (tonumber(d.claimAt) or 0) < 45 then return true, d.name end
+            if d.claim == job and os.time() - (tonumber(d.claimAt) or 0) < 90 then return true, d.name end
         end
     end
     return false
@@ -326,13 +384,17 @@ end
 
 local function clearedAtAll()
     local c = tonumber(S.clearedAt) or 0
-    for _, d in pairs(Team.members) do c = math.max(c, tonumber(d.clearedAt) or 0) end
+    if S.teamMode then
+        for _, d in pairs(Team.caches) do c = math.max(c, tonumber(d.clearedAt) or 0) end
+    end
     return c
 end
 local function tombAt(job)
     local t = tonumber(S.tomb[job]) or 0
-    for _, d in pairs(Team.members) do
-        if type(d.tomb) == "table" then t = math.max(t, tonumber(d.tomb[job]) or 0) end
+    if S.teamMode then
+        for _, d in pairs(Team.caches) do
+            if type(d.tomb) == "table" then t = math.max(t, tonumber(d.tomb[job]) or 0) end
+        end
     end
     return t
 end
@@ -348,9 +410,12 @@ function Team.union()
         if not cur or t > (tonumber(cur.rec.t) or 0) then out[job] = {rec = rec, by = by} end
     end
     for job, rec in pairs(S.servers) do add(job, rec, player.Name) end
-    for _, d in pairs(Team.members) do
-        if type(d.servers) == "table" then
-            for job, rec in pairs(d.servers) do add(job, rec, d.name or "?") end
+    if S.teamMode then
+        for id, d in pairs(Team.caches) do
+            if type(d.servers) == "table" then
+                local name = (Team.members[id] or {}).name or id
+                for job, rec in pairs(d.servers) do add(job, rec, name) end
+            end
         end
     end
     return out
@@ -358,7 +423,7 @@ end
 
 local unionCache, unionAt = {}, 0
 function Team.known(job)
-    if os.clock() - unionAt > 1 then
+    if os.clock() - unionAt > 2 then
         unionCache, unionAt = Team.union(), os.clock()
     end
     return unionCache[job] ~= nil
@@ -369,14 +434,14 @@ function Team.remove(job)
     S.tomb[job] = os.time()
     unionAt = 0
     save()
-    Team.write()
+    Team.writeCache()
 end
 function Team.clearAll()
     S.servers = {}
     S.clearedAt = os.time()
     unionAt = 0
     save()
-    Team.write()
+    Team.writeCache()
 end
 
 
@@ -385,7 +450,7 @@ local function remember(job, weather, hit)
         note = (S.servers[job] and S.servers[job].note) or "", p = #Players:GetPlayers()}
     save()
     unionAt = 0
-    Team.write()
+    Team.writeCache()
     if UI.refreshList then pcall(UI.refreshList) end
 end
 
@@ -744,10 +809,11 @@ end)
 local lastWhy = ""
 local function bestFromPool()
     local best, bestFree, loose, looseFree
-    local why = {cache = 0, tentado = 0, cheio = 0, poucasVagas = 0, equipe = 0}
+    local why = {cache = 0, tentado = 0, cheio = 0, poucasVagas = 0, equipe = 0, divisao = 0}
     poolStats() -- limpa os velhos
     for id, sv in pairs(pool) do
         if id == game.JobId then
+        elseif not Team.mine(id) then why.divisao += 1
         elseif Team.known(id) then why.cache += 1
         elseif Team.busy(id) then why.equipe += 1
         elseif tried[id] then why.tentado += 1
@@ -763,8 +829,8 @@ local function bestFromPool()
             end
         end
     end
-    lastWhy = string.format("descartados: cache %d, outra conta %d, já tentados %d, cheios %d, poucas vagas %d",
-        why.cache, why.equipe, why.tentado, why.cheio, why.poucasVagas)
+    lastWhy = string.format("de outras contas %d, cache %d, ocupados %d, já tentados %d, cheios %d, poucas vagas %d",
+        why.divisao, why.cache, why.equipe, why.tentado, why.cheio, why.poucasVagas)
     return best or loose, (best and bestFree) or looseFree
 end
 
@@ -1151,6 +1217,10 @@ bigButton("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
 step()
 section("EQUIPE (CONTAS)",
     "Todas as contas com o RX WEATHER aberto. ★ = líder (pede a lista de servidores). Nenhuma entra no servidor de outra nem nos do cache.")
+toggle("Modo equipe", "Divide os servidores entre as contas abertas", "teamMode", function()
+    unionAt = 0
+    if UI.refreshTeam then UI.refreshTeam() end
+end)
 UI.teamLabel = label(body, "Só esta conta por enquanto", 11, C.text, Enum.Font.Code)
 UI.teamLabel.Size = UDim2.new(1, -6, 0, 0)
 UI.teamLabel.AutomaticSize = Enum.AutomaticSize.Y
@@ -1178,6 +1248,10 @@ function UI.refreshTeam()
     for id, d in pairs(Team.members) do
         line(id, d.name, d.state, d.weather, d.job, d.at, d.alive)
     end
+    table.insert(lines, 1, S.teamMode
+        and string.format("Divisão: esta conta é a %d de %d (cada uma pega 1/%d dos servidores)",
+            Team.index, Team.count(), Team.count())
+        or "Modo equipe desligado: esta conta procura sozinha")
     UI.teamLabel.Text = table.concat(lines, "\n")
 end
 
@@ -1203,7 +1277,7 @@ bigButton("APAGAR OS SEM O CLIMA PROCURADO", nil, function()
     end
     unionAt = 0
     save()
-    Team.write()
+    Team.writeCache()
     UI.refreshList()
 end)
 bigButton("APAGAR TUDO (EQUIPE TODA)", C.danger, function()
@@ -1287,7 +1361,7 @@ function UI.refreshList()
                 S.servers[e.job].note = box.Text
                 e.rec.note = box.Text
                 unionAt = 0
-                Team.write()
+                Team.writeCache()
                 save()
                 UI.refreshList()
             end)
@@ -1392,24 +1466,27 @@ end)
 
 clog("INICIO", VERSION .. " carregado no servidor " .. game.JobId)
 Team.claim, Team.state = "", S.hunting and "procurando" or "parado"
+Team.writeCache()
 task.spawn(function()
-    local lastLeader
+    local n = 0
     while not unloaded do
         pcall(function()
             Team.weather = readWeather() or Team.weather
             if not S.hunting and not Team.state:find("ACHOU", 1, true) then Team.state = "parado" end
-            Team.read()
             Team.write()
-            unionAt = 0
-            local leader = Team.leader()
-            if leader ~= lastLeader then
-                clog("EQUIPE", leader == Team.me and "esta conta é a líder (pede a lista de servidores)"
-                    or ("líder: " .. tostring((Team.members[leader] or {}).name or leader)))
-                lastLeader = leader
+            if S.teamMode then
+                Team.read()
+                if n % 3 == 0 then
+                    Team.readCaches()
+                    unionAt = 0
+                end
+            else
+                Team.members, Team.roster, Team.index = {}, {Team.me}, 1
             end
+            n += 1
             if UI.refreshTeam then UI.refreshTeam() end
         end)
-        task.wait(2)
+        task.wait(3)
     end
 end)
 task.delay(3, releaseLock)
