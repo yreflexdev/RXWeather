@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.1"
+local VERSION = "v3.2"
 
 ----------------------------------------------------------------
 -- INICIO RAPIDO: so espera o basico do jogo existir
@@ -59,6 +59,7 @@ local S = {
     onEach = false,      -- Discord de cada servidor checado
     mention = false,     -- @everyone
     winX = -1, winY = -1,
+    conOpen = true, conX = -1, conY = -1,
     joinText = "",
     savedAt = 0,
     servers = {},        -- cache: [JobId] = {w = clima, t = os.time(), hit = bool, note = texto, p = jogadores}
@@ -108,7 +109,17 @@ local function connect(signal, fn)
 end
 
 local UI = {msg = "Pronto"}
+-- CONSOLE: tudo que acontece vai para a janela "RX CONSOLE" (ultimas 300 linhas)
+local LOGS = {}
+local function clog(kind, text)
+    local line = os.date("%H:%M:%S") .. "  [" .. kind .. "]  " .. tostring(text)
+    table.insert(LOGS, line)
+    if #LOGS > 300 then table.remove(LOGS, 1) end
+    if UI.pushLog then pcall(UI.pushLog, line, kind) end
+end
+
 local function setStatus(text)
+    if UI.msg ~= text then clog("STATUS", text) end
     UI.msg = text
 end
 
@@ -210,7 +221,11 @@ local function sendWebhook(title, color, weather)
     local ok, res = pcall(req, {Url = WEBHOOK_URL, Method = "POST",
         Headers = {["Content-Type"] = "application/json"}, Body = Http:JSONEncode(body)})
     local code = ok and type(res) == "table" and (res.StatusCode or res.Status) or nil
-    if ok and (not code or (tonumber(code) and tonumber(code) < 300)) then return true end
+    if ok and (not code or (tonumber(code) and tonumber(code) < 300)) then
+        clog("DISCORD", "enviado: " .. title)
+        return true
+    end
+    clog("DISCORD", "falhou: " .. tostring(code or res))
     setStatus("Webhook falhou: " .. tostring(code or res))
     return false
 end
@@ -218,12 +233,21 @@ end
 ----------------------------------------------------------------
 -- TELEPORTE (um por vez, com limite de frequencia)
 ----------------------------------------------------------------
-local teleporting, teleFailed = false, false
+local teleporting, teleFailed, teleStarted = false, false, false
 local teleTimes = {}
 connect(TeleportService.TeleportInitFailed, function(plr, result, msg)
     if plr == player then
         teleporting, teleFailed = false, true
-        setStatus("Não entrou: " .. tostring(result) .. " (" .. tostring(msg) .. ")")
+        clog("TELEPORTE", "falhou: " .. tostring(result) .. " - " .. tostring(msg))
+        setStatus("Não entrou: " .. tostring(result))
+    end
+end)
+connect(player.OnTeleport, function(state)
+    clog("TELEPORTE", "estado: " .. tostring(state))
+    if state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
+        teleStarted = true
+    elseif state == Enum.TeleportState.Failed then
+        teleporting, teleFailed = false, true
     end
 end)
 
@@ -242,11 +266,25 @@ local function safeTeleport(placeId, jobId)
         task.wait(waitFor)
     end
     table.insert(teleTimes, os.clock())
-    teleporting, teleFailed = true, false
-    local ok = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, player) end)
-    if not ok then teleporting = false return false end
+    teleporting, teleFailed, teleStarted = true, false, false
+    clog("TELEPORTE", "tentando " .. jobId)
+    local ok, err = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, player) end)
+    if not ok then
+        teleporting = false
+        clog("TELEPORTE", "erro ao pedir: " .. tostring(err))
+        return false
+    end
+    -- se em 8s nem comecou, conta como falha e tenta outro (antes esperava 25s)
     local t0 = os.clock()
-    while teleporting and not teleFailed and os.clock() - t0 < 25 do task.wait(0.5) end
+    while teleporting and not teleFailed do
+        local limit = teleStarted and 25 or 8
+        if os.clock() - t0 > limit then
+            clog("TELEPORTE", "sem resposta em " .. limit .. "s, tentando outro")
+            teleFailed = true
+            break
+        end
+        task.wait(0.2)
+    end
     teleporting = false
     return not teleFailed
 end
@@ -275,14 +313,33 @@ local cursorBank = {}    -- paginas seguintes que ja conhecemos (para pedir em p
 local fetching = 0
 local tried = {}         -- servidores que ja tentou entrar nesta sessao
 
+-- baixa um link: HttpGet do jogo; se falhar, pelo request() do executor
+local function httpGet(url)
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" and body ~= "" then return body end
+    local req = (syn and syn.request) or http_request or request or (http and http.request)
+    if req then
+        local ok2, res = pcall(req, {Url = url, Method = "GET"})
+        if ok2 and type(res) == "table" and type(res.Body) == "string" then return res.Body end
+    end
+    return nil, tostring(body)
+end
+
 local function fetchPage(sort, cursor)
     local url = string.format(
         "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true%s",
         game.PlaceId, sort, cursor and ("&cursor=" .. cursor) or "")
-    local ok, body = pcall(function() return game:HttpGet(url) end)
-    if not ok or type(body) ~= "string" then return end
+    local body, err = httpGet(url)
+    if not body then
+        clog("LISTA", "falhou (" .. sort .. "): " .. tostring(err))
+        return
+    end
     local ok2, data = pcall(function() return Http:JSONDecode(body) end)
-    if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then return end
+    if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then
+        clog("LISTA", "resposta estranha (" .. sort .. "): " .. body:sub(1, 120))
+        return
+    end
+    clog("LISTA", string.format("%s%s: %d servidores", sort, cursor and " (pág. seguinte)" or "", #data.data))
     local now = os.clock()
     for _, sv in ipairs(data.data) do
         if type(sv.id) == "string" then
@@ -326,6 +383,12 @@ local function bestFromPool()
     return best
 end
 
+local function poolSize()
+    local n = 0
+    for _ in pairs(pool) do n += 1 end
+    return n
+end
+
 local function pickServer()
     cleanCache()
     local id = bestFromPool()
@@ -340,6 +403,7 @@ local function pickServer()
         task.wait(0.1)
         id = bestFromPool()
     until id or (fetching == 0 and os.clock() - t0 > 0.5) or os.clock() - t0 > 10
+    clog("RESERVA", string.format("%d servidores na reserva, escolhido: %s", poolSize(), tostring(id)))
     return id
 end
 
@@ -347,7 +411,7 @@ local hopping = false
 local function hop(manual)
     if hopping then return end
     hopping = true
-    for attempt = 1, 6 do
+    for attempt = 1, 10 do
         if unloaded then break end
         local id = pickServer()
         if not id then
@@ -378,6 +442,7 @@ local function hunt()
         local w = readWeather()
         local elapsed = os.clock() - t0
         if isTarget(w) then
+            clog("CLIMA", "ACHOU " .. w .. " em " .. game.JobId)
             remember(game.JobId, w, true)
             setStatus("ACHOU " .. w .. "!")
             if S.onFound then task.spawn(sendWebhook, "🌌 " .. w .. " encontrado!", 0x57F287, w) end
@@ -395,6 +460,7 @@ local function hunt()
             hop(false)
             t0 = os.clock()
         elseif (w and elapsed >= S.settle) or elapsed >= S.waitTime then
+            clog("CLIMA", "aqui: " .. tostring(w or "não apareceu") .. " -> trocando")
             remember(game.JobId, w or "?", false)
             if S.onEach then task.spawn(sendWebhook, "Servidor checado", 0x5865F2, w) end
             hop(false)
@@ -463,7 +529,7 @@ header.AutoButtonColor = false
 header.Parent = win
 corner(header, 12)
 local title = label(header, "RX WEATHER  ·  " .. VERSION, 13, C.text, Enum.Font.GothamBlack)
-title.Size = UDim2.new(1, -50, 1, 0)
+title.Size = UDim2.new(1, -100, 1, 0)
 title.Position = UDim2.fromOffset(12, 0)
 
 local body = Instance.new("ScrollingFrame")
@@ -800,6 +866,100 @@ function UI.refreshList()
 end
 
 ----------------------------------------------------------------
+-- JANELA DO CONSOLE (o que esta acontecendo, ao vivo)
+----------------------------------------------------------------
+local con = Instance.new("Frame")
+con.Size = UDim2.fromOffset(420, 300)
+con.Position = (S.conX >= 0) and UDim2.fromOffset(S.conX, S.conY) or UDim2.new(0.5, 180, 0, 60)
+con.BackgroundColor3 = C.bg
+con.Visible = S.conOpen
+con.Parent = gui
+corner(con, 12)
+
+local conHeader = Instance.new("TextButton")
+conHeader.Size = UDim2.new(1, 0, 0, 34)
+conHeader.BackgroundColor3 = C.header
+conHeader.Text = ""
+conHeader.AutoButtonColor = false
+conHeader.Parent = con
+corner(conHeader, 12)
+local conTitle = label(conHeader, "RX CONSOLE", 12, C.text, Enum.Font.GothamBlack)
+conTitle.Size = UDim2.new(1, -200, 1, 0)
+conTitle.Position = UDim2.fromOffset(12, 0)
+
+local function conButton(text, x, w, color, fn)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(w, 22)
+    b.Position = UDim2.new(1, x, 0.5, -11)
+    b.BackgroundColor3 = color or C.item
+    b.Text = text
+    b.TextColor3 = C.text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Parent = conHeader
+    corner(b, 6)
+    connect(b.MouseButton1Click, fn)
+end
+
+local conScroll = Instance.new("ScrollingFrame")
+conScroll.Size = UDim2.new(1, -16, 1, -44)
+conScroll.Position = UDim2.fromOffset(8, 40)
+conScroll.BackgroundColor3 = Color3.fromRGB(11, 12, 18)
+conScroll.BorderSizePixel = 0
+conScroll.ScrollBarThickness = 4
+conScroll.ScrollBarImageColor3 = C.accent
+conScroll.CanvasSize = UDim2.new()
+conScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+conScroll.Parent = con
+corner(conScroll, 8)
+local conText = Instance.new("TextLabel")
+conText.Size = UDim2.new(1, -12, 0, 0)
+conText.Position = UDim2.fromOffset(6, 4)
+conText.AutomaticSize = Enum.AutomaticSize.Y
+conText.BackgroundTransparency = 1
+conText.TextColor3 = Color3.fromRGB(200, 210, 230)
+conText.Font = Enum.Font.Code
+conText.TextSize = 11
+conText.TextWrapped = true
+conText.TextXAlignment = Enum.TextXAlignment.Left
+conText.TextYAlignment = Enum.TextYAlignment.Top
+conText.Text = ""
+conText.Parent = conScroll
+
+-- redesenha no maximo 4x por segundo e desce para a ultima linha
+local conDirty = false
+function UI.pushLog()
+    conDirty = true
+end
+task.spawn(function()
+    while not unloaded do
+        if conDirty and con.Visible then
+            conDirty = false
+            local from = math.max(1, #LOGS - 150)
+            conText.Text = table.concat(LOGS, "\n", from, #LOGS)
+            task.defer(function()
+                conScroll.CanvasPosition = Vector2.new(0, math.max(0, conScroll.AbsoluteCanvasSize.Y))
+            end)
+        end
+        task.wait(0.25)
+    end
+end)
+
+conButton("LIMPAR", -186, 56, nil, function()
+    table.clear(LOGS)
+    conText.Text = ""
+end)
+conButton("COPIAR", -126, 56, nil, function()
+    if setclipboard then pcall(setclipboard, table.concat(LOGS, "\n")) end
+    clog("CONSOLE", "copiado para a área de transferência")
+end)
+conButton("FECHAR", -66, 58, C.danger, function()
+    con.Visible = false
+    S.conOpen = false
+    save()
+end)
+
+----------------------------------------------------------------
 -- FECHAR E ARRASTAR
 ----------------------------------------------------------------
 local function unload()
@@ -822,6 +982,23 @@ closeBtn.Font = Enum.Font.GothamBold
 closeBtn.TextSize = 13
 closeBtn.Parent = header
 corner(closeBtn, 7)
+local logBtn = Instance.new("TextButton")
+logBtn.Size = UDim2.fromOffset(44, 26)
+logBtn.Position = UDim2.new(1, -84, 0.5, -13)
+logBtn.BackgroundColor3 = C.item
+logBtn.Text = "LOG"
+logBtn.TextColor3 = C.text
+logBtn.Font = Enum.Font.GothamBold
+logBtn.TextSize = 11
+logBtn.Parent = header
+corner(logBtn, 7)
+connect(logBtn.MouseButton1Click, function()
+    con.Visible = not con.Visible
+    S.conOpen = con.Visible
+    if con.Visible then UI.pushLog() end
+    save()
+end)
+
 local confirmUntil = 0
 connect(closeBtn.MouseButton1Click, function()
     if os.clock() < confirmUntil then unload() return end
@@ -836,27 +1013,29 @@ connect(closeBtn.MouseButton1Click, function()
     end)
 end)
 
-do
+local function draggable(handle, frame, kx, ky)
     local drag, start, pos = false, nil, nil
-    connect(header.InputBegan, function(i)
+    connect(handle.InputBegan, function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            drag, start, pos = true, i.Position, win.Position
+            drag, start, pos = true, i.Position, frame.Position
         end
     end)
     connect(UIS.InputChanged, function(i)
         if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
             local d = i.Position - start
-            win.Position = UDim2.new(pos.X.Scale, pos.X.Offset + d.X, pos.Y.Scale, pos.Y.Offset + d.Y)
+            frame.Position = UDim2.new(pos.X.Scale, pos.X.Offset + d.X, pos.Y.Scale, pos.Y.Offset + d.Y)
         end
     end)
     connect(UIS.InputEnded, function(i)
         if drag and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
             drag = false
-            S.winX, S.winY = math.floor(win.AbsolutePosition.X), math.floor(win.AbsolutePosition.Y)
+            S[kx], S[ky] = math.floor(frame.AbsolutePosition.X), math.floor(frame.AbsolutePosition.Y)
             save()
         end
     end)
 end
+draggable(header, win, "winX", "winY")
+draggable(conHeader, con, "conX", "conY")
 
 ----------------------------------------------------------------
 -- LOOPS
@@ -882,6 +1061,7 @@ task.spawn(function()
     end
 end)
 
+clog("INICIO", VERSION .. " carregado no servidor " .. game.JobId)
 task.spawn(refreshPool) -- reserva pronta antes da primeira troca
 if S.hunting then task.spawn(hunt) end
 print("[RX WEATHER] " .. VERSION .. " carregado")
