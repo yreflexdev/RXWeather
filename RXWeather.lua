@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.5"
+local VERSION = "v1.6"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -464,7 +464,7 @@ do
 end
 
 local win = Instance.new("Frame")
-win.Size = UDim2.fromOffset(290, 380)
+win.Size = UDim2.fromOffset(300, 460)
 win.Position = UDim2.new(0.5, -140, 0, 70)
 win.BackgroundColor3 = C.bg
 win.Parent = gui
@@ -656,12 +656,61 @@ end
 
 step()
 -- painel: so titulos
-local function num(title, key, lo, hi)
-    input(title, S[key], function(t, box)
-        local n = tonumber(t)
-        if n and n >= lo and n <= hi then S[key] = n end
-        box.Text = tostring(S[key])
+-- numero com botoes - e + (e da para digitar no meio)
+local function num(title, key, lo, hi, stepBy)
+    stepBy = stepBy or 1
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -6, 0, 30)
+    row.BackgroundColor3 = C.item
+    row.LayoutOrder = nextOrder()
+    row.Parent = body
+    corner(row, 7)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -112, 1, 0)
+    l.Position = UDim2.fromOffset(10, 0)
+    l.BackgroundTransparency = 1
+    l.Text = title
+    l.TextColor3 = C.text
+    l.Font = Enum.Font.GothamMedium
+    l.TextSize = 11
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.TextTruncate = Enum.TextTruncate.AtEnd
+    l.Parent = row
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.fromOffset(40, 22)
+    box.Position = UDim2.new(1, -76, 0.5, -11)
+    box.BackgroundColor3 = C.bg
+    box.Text = tostring(S[key])
+    box.TextColor3 = C.text
+    box.Font = Enum.Font.GothamBold
+    box.TextSize = 11
+    box.ClearTextOnFocus = false
+    box.Parent = row
+    corner(box, 6)
+    local function set(n)
+        n = math.clamp(math.floor(n * 10 + 0.5) / 10, lo, hi)
+        S[key] = n
+        box.Text = tostring(n)
         save()
+    end
+    local function small(text, x, delta)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(24, 22)
+        b.Position = UDim2.new(1, x, 0.5, -11)
+        b.BackgroundColor3 = C.hover
+        b.Text = text
+        b.TextColor3 = C.text
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 14
+        b.Parent = row
+        corner(b, 6)
+        connect(b.MouseButton1Click, function() set((tonumber(S[key]) or lo) + delta) end)
+    end
+    small("-", -104, -stepBy)
+    small("+", -32, stepBy)
+    connect(box.FocusLost, function()
+        local n = tonumber(box.Text)
+        if n then set(n) else box.Text = tostring(S[key]) end
     end)
 end
 local function flag(title, key, after)
@@ -684,10 +733,10 @@ UI.huntToggle = flag("Procurar", "hunting", function(v)
     if v then task.spawn(hunt) end
 end)
 flag("Continuar depois de achar", "keepGoing")
-num("Esperar o clima no máximo (s)", "waitTime", 3, 120)
-num("Esperar depois do clima aparecer (s)", "settle", 0, 30)
-num("Pausa antes de trocar (s)", "hopDelay", 0, 60)
-num("Vagas livres mínimas", "minFree", 1, 20)
+num("Esperar o clima no máximo (s)", "waitTime", 3, 120, 1)
+num("Esperar depois do clima (s)", "settle", 0, 30, 0.5)
+num("Pausa antes de trocar (s)", "hopDelay", 0, 60, 1)
+num("Vagas livres mínimas", "minFree", 1, 20, 1)
 button("TROCAR DE SERVIDOR", nil, function() hop(true) end)
 button("LIMPAR VISITADOS", C.danger, function()
     S.visited, S.history = {}, {}
@@ -696,7 +745,7 @@ end)
 
 section("EXECUTAR DE NOVO")
 flag("Executar ao entrar em outro servidor", "autoExec")
-num("Esperar para executar (s)", "execDelay", 5, 120)
+num("Esperar para executar (s)", "execDelay", 5, 120, 5)
 
 section("DISCORD")
 flag("Avisar quando achar", "onFound")
