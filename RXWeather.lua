@@ -6,10 +6,16 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.9"
+local VERSION = "v4.0"
 
 ----------------------------------------------------------------
--- INICIO RAPIDO: so espera o basico do jogo existir
+-- ANTES DE TUDO: alivia o PC enquanto o jogo carrega (varios Roblox abrindo juntos)
+----------------------------------------------------------------
+pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(false) end)
+pcall(function() if setfpscap then setfpscap(10) end end)
+
+----------------------------------------------------------------
+-- INICIO: so espera o basico do jogo existir
 ----------------------------------------------------------------
 if not game:IsLoaded() then
     game.Loaded:Wait()
@@ -50,8 +56,37 @@ local genv = {}
 pcall(function() if getgenv then genv = getgenv() end end)
 if genv.RXW_Unload then pcall(genv.RXW_Unload) end
 
--- varias contas abrindo juntas: cada uma espera um tempo diferente antes de comecar
-task.wait(1 + (player.UserId % 7) * 0.6 + math.random() * 1.5)
+-- VARIOS ROBLOX JUNTOS: um carrega por vez.
+-- Quem comeca grava RXWeather_lock.json; os outros esperam ele terminar (ou 25s, se ele travou).
+local LOCK_FILE = "RXWeather_lock.json"
+local function lockNow() return DateTime.now().UnixTimestampMillis / 1000 end
+do
+    local Hs = game:GetService("HttpService")
+    task.wait((player.UserId % 5) * 0.4 + math.random() * 1.2) -- espalha a primeira olhada
+    local t0 = os.clock()
+    while os.clock() - t0 < 90 do
+        local busy = false
+        pcall(function()
+            local d = Hs:JSONDecode(readfile(LOCK_FILE))
+            if type(d) == "table" and tostring(d.uid) ~= tostring(player.UserId)
+                and lockNow() - (tonumber(d.t) or 0) < 25 then
+                busy = true
+            end
+        end)
+        if not busy then break end
+        task.wait(1 + math.random())
+    end
+    pcall(function()
+        writefile(LOCK_FILE, Hs:JSONEncode({uid = tostring(player.UserId), t = lockNow()}))
+    end)
+    -- espera mais um pouco: o jogo deste Roblox termina de assentar
+    task.wait(2)
+end
+local function releaseLock()
+    pcall(function()
+        writefile(LOCK_FILE, game:GetService("HttpService"):JSONEncode({uid = "", t = 0}))
+    end)
+end
 
 -- carrega em partes, com pausa entre elas
 local function step()
@@ -1377,5 +1412,6 @@ task.spawn(function()
         task.wait(2)
     end
 end)
+task.delay(3, releaseLock)
 if S.hunting then task.delay(2, hunt) end
 print("[RX WEATHER] " .. VERSION .. " carregado")
