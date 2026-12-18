@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.3"
+local VERSION = "v1.4"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -28,34 +28,37 @@ do
     end
 end
 
--- carregamento aos poucos: cada etapa grava no RXWeather_log.txt e espera um pouco
-local LOG = ""
+-- carregamento leve: so pequenas pausas entre as partes
 local function log(msg)
-    LOG = LOG .. os.date("%H:%M:%S") .. "  " .. msg .. "\n"
     print("[RX WEATHER] " .. msg)
-    if writefile then pcall(writefile, "RXWeather_log.txt", LOG) end
 end
-local function step(name)
-    log("carregando: " .. name)
-    task.wait(0.25)
+local function step()
+    task.wait(0.05)
 end
-log("iniciando " .. "RX WEATHER")
-task.wait(1)
 
--- nao roda duas vezes no mesmo servidor (fila do teleporte + autoexec)
+-- nao roda duas vezes NESTE servidor (fila do teleporte + autoexec).
+-- Antes usava um tempo guardado no executor, que continua entre servidores
+-- e fazia o script NAO rodar no servidor novo. Agora olha a propria tela:
+-- cada servidor tem um PlayerGui novo.
 local genv = {}
 pcall(function()
     if getgenv then genv = getgenv() end
 end)
-if genv.RXW_BOOT and os.clock() - genv.RXW_BOOT < 30 then
-    return
+do
+    local pg = Players.LocalPlayer:WaitForChild("PlayerGui", 20)
+    local old = pg and pg:FindFirstChild("RXWeather")
+    if old then
+        local started = old:GetAttribute("startedAt")
+        if old:GetAttribute("jobId") == game.JobId and started and os.clock() - started < 20 then
+            return -- acabou de carregar aqui (autoexec + fila ao mesmo tempo)
+        end
+    end
 end
-genv.RXW_BOOT = os.clock()
 if genv.RXW_Unload then
     pcall(genv.RXW_Unload)
 end
 
-step("1/12 servicos e estado")
+step()
 ----------------------------------------------------------------
 -- SERVICOS E ESTADO
 ----------------------------------------------------------------
@@ -113,7 +116,7 @@ local function setStatus(text)
     end
 end
 
-step("2/12 leitura do clima")
+step()
 ----------------------------------------------------------------
 -- CLIMA: texto no topo da tela do jogo (AboveTopStrip.Stats.*.Weather)
 ----------------------------------------------------------------
@@ -140,7 +143,7 @@ local function isTarget(weather)
     return weather ~= nil and S.target ~= "" and weather:lower():find(S.target:lower(), 1, true) ~= nil
 end
 
-step("3/12 auto executar")
+step()
 ----------------------------------------------------------------
 -- AUTO EXECUTAR (queue_on_teleport)
 ----------------------------------------------------------------
@@ -187,7 +190,7 @@ end
 -- a fila e feita so na hora de trocar de servidor (botao/procura/entrar),
 -- sem ficar escutando o teleporte o tempo todo
 
-step("4/12 webhook")
+step()
 ----------------------------------------------------------------
 -- WEBHOOK (Discord)
 ----------------------------------------------------------------
@@ -248,7 +251,7 @@ local function sendWebhook(title, color, weather)
     return false
 end
 
-step("5/12 entrar em servidor")
+step()
 ----------------------------------------------------------------
 -- ENTRAR EM SERVIDOR (JobId, codigo do webhook ou link)
 ----------------------------------------------------------------
@@ -285,7 +288,7 @@ connect(TeleportService.TeleportInitFailed, function(plr, result, msg)
     end
 end)
 
-step("6/12 trocar de servidor")
+step()
 ----------------------------------------------------------------
 -- TROCAR DE SERVIDOR (servidores publicos que ainda nao visitou)
 ----------------------------------------------------------------
@@ -338,7 +341,7 @@ local function hop(manual)
     hopping = false
 end
 
-step("7/12 procura")
+step()
 ----------------------------------------------------------------
 -- PROCURA
 ----------------------------------------------------------------
@@ -410,7 +413,7 @@ local function hunt()
     running = false
 end
 
-step("8/12 janela")
+step()
 ----------------------------------------------------------------
 -- TELA
 ----------------------------------------------------------------
@@ -442,6 +445,8 @@ local gui = Instance.new("ScreenGui")
 gui.Name = "RXWeather"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 50
+gui:SetAttribute("jobId", game.JobId)
+gui:SetAttribute("startedAt", os.clock())
 do
     local pg = player:WaitForChild("PlayerGui")
     local old = pg:FindFirstChild("RXWeather")
@@ -640,7 +645,7 @@ local function button(text, color, callback)
     return b
 end
 
-step("9/12 painel")
+step()
 -- painel super simples: status, clima procurado, procurar, trocar, entrar
 UI.status = info("Clima aqui: ...", C.text)
 input("Clima procurado", S.target, function(t, box)
@@ -657,13 +662,10 @@ button("TROCAR DE SERVIDOR", nil, function() hop(true) end)
 local joinBox = input("Entrar (JobId/link)", "", function() end)
 joinBox.PlaceholderText = "cole aqui"
 button("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
-if not queueFn() then
-    info("Para rodar sozinho em todo servidor: coloque o loadstring na pasta autoexec do Xeno.", C.danger)
-end
 function UI.refresh() end
 
-step("12/12 botoes e minimizar")
--- botoes do topo: X fecha (2 cliques), - minimiza para um quadradinho
+step()
+-- botao do topo: X fecha (2 cliques)
 local function unload()
     if unloaded then return end
     unloaded = true
@@ -688,30 +690,7 @@ connect(closeBtn.MouseButton1Click, function()
     end)
 end)
 
-local minBtn = headerButton("-", -64)
-local mini = Instance.new("TextButton")
-mini.AnchorPoint = Vector2.new(0.5, 0)
-mini.Position = UDim2.new(0.5, 60, 0, 6) -- em cima, ao lado do meio (o RX HUB fica no meio)
-mini.Size = UDim2.fromOffset(42, 42)
-mini.BackgroundColor3 = Color3.new(1, 1, 1)
-mini.Text = "☁"
-mini.TextColor3 = Color3.new(1, 1, 1)
-mini.Font = Enum.Font.GothamBlack
-mini.TextSize = 18
-mini.AutoButtonColor = false
-mini.Visible = false
-mini.Parent = gui
-corner(mini, 12)
-local grad = Instance.new("UIGradient")
-grad.Color = ColorSequence.new(C.accent, C.accent2)
-grad.Rotation = 45
-grad.Parent = mini
-
-local function minimize() win.Visible = false mini.Visible = true end
-local function restore() mini.Visible = false win.Visible = true end
-connect(minBtn.MouseButton1Click, minimize)
-
--- arrastar a janela pelo topo e o quadradinho (clique rapido abre)
+-- arrastar a janela pelo topo
 local function draggable(handle, target, onClick)
     local drag, start, pos, moved = false, nil, nil, false
     connect(handle.InputBegan, function(i)
@@ -734,10 +713,6 @@ local function draggable(handle, target, onClick)
     end)
 end
 draggable(header, win, nil)
-draggable(mini, mini, restore)
-
--- comeca minimizado se estiver procurando (para nao atrapalhar)
-if S.hunting then minimize() end
 
 ----------------------------------------------------------------
 -- LOOP DO PAINEL + CONTINUA A PROCURA DEPOIS DO TELEPORTE
@@ -754,5 +729,10 @@ end)
 if S.hunting then
     task.delay(3, hunt)
 end
+
+-- prepara a execucao no proximo servidor (qualquer troca: procura, portal, entrar)
+task.delay(2, function()
+    if not unloaded then queueSelf() end
+end)
 
 log(VERSION .. " carregado")
