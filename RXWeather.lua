@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.2"
+local VERSION = "v3.3"
 
 ----------------------------------------------------------------
 -- INICIO RAPIDO: so espera o basico do jogo existir
@@ -51,7 +51,7 @@ local S = {
     settle = 2,          -- depois que o clima aparece, espera isso antes de decidir (s)
     hopDelay = 0,        -- pausa antes de cada troca (s)
     minFree = 2,         -- vagas livres minimas no servidor escolhido
-    parallel = 10,       -- pedidos de lista de servidores ao mesmo tempo
+    parallel = 2,        -- pedidos de lista de servidores ao mesmo tempo (a API limita: 2 e o seguro)
     hopGap = 3,          -- intervalo minimo entre trocas (s)
     expireMin = 30,      -- apaga servidores do cache depois de X minutos (0 = nunca)
     onlyTarget = false,  -- lista mostra so servidores com o clima procurado
@@ -62,6 +62,7 @@ local S = {
     conOpen = true, conX = -1, conY = -1,
     joinText = "",
     savedAt = 0,
+    parFix = false,
     servers = {},        -- cache: [JobId] = {w = clima, t = os.time(), hit = bool, note = texto, p = jogadores}
 }
 
@@ -90,6 +91,9 @@ pcall(function()
     if type(mem) == "table" and (tonumber(mem.savedAt) or 0) > (tonumber(S.savedAt) or 0) then load(mem) end
 end)
 
+if (tonumber(S.parallel) or 2) > 3 and not S.parFix then S.parallel = 2 end
+S.parFix = true
+
 local function save()
     S.savedAt = os.time()
     pcall(function()
@@ -112,7 +116,7 @@ local UI = {msg = "Pronto"}
 -- CONSOLE: tudo que acontece vai para a janela "RX CONSOLE" (ultimas 300 linhas)
 local LOGS = {}
 local function clog(kind, text)
-    local line = os.date("%H:%M:%S") .. "  [" .. kind .. "]  " .. tostring(text)
+    local line = os.date("%H:%M:%S") .. "  [" .. kind .. "]  " .. tostring(text):gsub("[\r\n]+", " ")
     table.insert(LOGS, line)
     if #LOGS > 300 then table.remove(LOGS, 1) end
     if UI.pushLog then pcall(UI.pushLog, line, kind) end
@@ -311,6 +315,8 @@ end
 local pool = {}          -- [JobId] = {t = quando viu, playing, max}
 local cursorBank = {}    -- paginas seguintes que ja conhecemos (para pedir em paralelo)
 local fetching = 0
+local apiCooldown = 0    -- a API limitou: espera ate esse os.clock()
+local apiBackoff = 5
 local tried = {}         -- servidores que ja tentou entrar nesta sessao
 
 -- baixa um link: HttpGet do jogo; se falhar, pelo request() do executor
@@ -336,9 +342,13 @@ local function fetchPage(sort, cursor)
     end
     local ok2, data = pcall(function() return Http:JSONDecode(body) end)
     if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then
-        clog("LISTA", "resposta estranha (" .. sort .. "): " .. body:sub(1, 120))
+        -- {"errors":[{"code":0,...}]} = muitos pedidos (limite da API): espera e dobra a espera
+        apiCooldown = os.clock() + apiBackoff
+        clog("LISTA", string.format("API limitou os pedidos, pausa de %ds", apiBackoff))
+        apiBackoff = math.min(60, apiBackoff * 2)
         return
     end
+    apiBackoff = 5
     clog("LISTA", string.format("%s%s: %d servidores", sort, cursor and " (pág. seguinte)" or "", #data.data))
     local now = os.clock()
     for _, sv in ipairs(data.data) do
@@ -353,9 +363,9 @@ end
 
 -- dispara ate S.parallel pedidos de uma vez
 local function refreshPool()
-    if fetching > 0 then return end
+    if fetching > 0 or os.clock() < apiCooldown then return end
     local jobs = {{sort = "Asc"}, {sort = "Desc"}}
-    local n = math.max(1, math.floor(tonumber(S.parallel) or 10))
+    local n = math.max(1, math.floor(tonumber(S.parallel) or 2))
     while #jobs < n and #cursorBank > 0 do
         table.insert(jobs, table.remove(cursorBank, math.random(1, #cursorBank)))
     end
@@ -369,18 +379,33 @@ local function refreshPool()
 end
 
 -- melhor servidor da reserva (o mais vazio dentro das regras; nunca o atual/cache/ja tentado)
+local lastWhy = ""
 local function bestFromPool()
     local now = os.clock()
-    local best, bestP
+    local best, bestP, loose, looseP
+    local why = {velho = 0, atual = 0, cache = 0, tentado = 0, cheio = 0, poucasVagas = 0}
     for id, sv in pairs(pool) do
-        if now - sv.t > 120 then
-            pool[id] = nil -- informacao velha
-        elseif id ~= game.JobId and not S.servers[id] and not tried[id]
-            and sv.playing <= sv.max - S.minFree then
-            if not bestP or sv.playing < bestP then best, bestP = id, sv.playing end
+        if now - sv.t > 300 then
+            pool[id] = nil
+            why.velho += 1
+        elseif id == game.JobId then why.atual += 1
+        elseif S.servers[id] then why.cache += 1
+        elseif tried[id] then why.tentado += 1
+        elseif sv.max > 0 and sv.playing >= sv.max then why.cheio += 1
+        else
+            local free = (sv.max > 0) and (sv.max - sv.playing) or 99
+            if free >= S.minFree then
+                if not bestP or sv.playing < bestP then best, bestP = id, sv.playing end
+            else
+                why.poucasVagas += 1
+                if not looseP or sv.playing < looseP then loose, looseP = id, sv.playing end
+            end
         end
     end
-    return best
+    lastWhy = string.format("descartados: cache %d, já tentados %d, cheios %d, poucas vagas %d",
+        why.cache, why.tentado, why.cheio, why.poucasVagas)
+    -- nenhum com as vagas pedidas: usa o melhor com pelo menos 1 vaga
+    return best or loose
 end
 
 local function poolSize()
@@ -393,8 +418,8 @@ local function pickServer()
     cleanCache()
     local id = bestFromPool()
     if id then
-        -- ja pede mais em segundo plano para a proxima troca
-        task.spawn(refreshPool)
+        clog("RESERVA", "escolhido " .. id .. " (" .. lastWhy .. ")")
+        if poolSize() < 30 then task.spawn(refreshPool) end
         return id
     end
     refreshPool()
@@ -403,7 +428,7 @@ local function pickServer()
         task.wait(0.1)
         id = bestFromPool()
     until id or (fetching == 0 and os.clock() - t0 > 0.5) or os.clock() - t0 > 10
-    clog("RESERVA", string.format("%d servidores na reserva, escolhido: %s", poolSize(), tostring(id)))
+    clog("RESERVA", string.format("%d na reserva, escolhido: %s (%s)", poolSize(), tostring(id), lastWhy))
     return id
 end
 
@@ -869,7 +894,7 @@ end
 -- JANELA DO CONSOLE (o que esta acontecendo, ao vivo)
 ----------------------------------------------------------------
 local con = Instance.new("Frame")
-con.Size = UDim2.fromOffset(420, 300)
+con.Size = UDim2.fromOffset(460, 340)
 con.Position = (S.conX >= 0) and UDim2.fromOffset(S.conX, S.conY) or UDim2.new(0.5, 180, 0, 60)
 con.BackgroundColor3 = C.bg
 con.Visible = S.conOpen
@@ -901,45 +926,108 @@ local function conButton(text, x, w, color, fn)
     connect(b.MouseButton1Click, fn)
 end
 
+-- pesquisa (lupa)
+local search = Instance.new("TextBox")
+search.Size = UDim2.new(1, -16, 0, 24)
+search.Position = UDim2.fromOffset(8, 40)
+search.BackgroundColor3 = C.item
+search.Text = ""
+search.PlaceholderText = "🔍  pesquisar no console (ex.: TELEPORTE, falhou, Aurora)"
+search.TextColor3 = C.text
+search.PlaceholderColor3 = C.sub
+search.Font = Enum.Font.Gotham
+search.TextSize = 11
+search.TextXAlignment = Enum.TextXAlignment.Left
+search.ClearTextOnFocus = false
+search.Parent = con
+corner(search, 6)
+do
+    local p = Instance.new("UIPadding")
+    p.PaddingLeft = UDim.new(0, 8)
+    p.Parent = search
+end
+
 local conScroll = Instance.new("ScrollingFrame")
-conScroll.Size = UDim2.new(1, -16, 1, -44)
-conScroll.Position = UDim2.fromOffset(8, 40)
+conScroll.Size = UDim2.new(1, -16, 1, -76)
+conScroll.Position = UDim2.fromOffset(8, 70)
 conScroll.BackgroundColor3 = Color3.fromRGB(11, 12, 18)
 conScroll.BorderSizePixel = 0
-conScroll.ScrollBarThickness = 4
+conScroll.ScrollBarThickness = 6
 conScroll.ScrollBarImageColor3 = C.accent
+conScroll.ScrollingDirection = Enum.ScrollingDirection.Y
 conScroll.CanvasSize = UDim2.new()
 conScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 conScroll.Parent = con
 corner(conScroll, 8)
-local conText = Instance.new("TextLabel")
-conText.Size = UDim2.new(1, -12, 0, 0)
-conText.Position = UDim2.fromOffset(6, 4)
-conText.AutomaticSize = Enum.AutomaticSize.Y
-conText.BackgroundTransparency = 1
-conText.TextColor3 = Color3.fromRGB(200, 210, 230)
-conText.Font = Enum.Font.Code
-conText.TextSize = 11
-conText.TextWrapped = true
-conText.TextXAlignment = Enum.TextXAlignment.Left
-conText.TextYAlignment = Enum.TextYAlignment.Top
-conText.Text = ""
-conText.Parent = conScroll
+do
+    local l = Instance.new("UIListLayout")
+    l.SortOrder = Enum.SortOrder.LayoutOrder
+    l.Parent = conScroll
+    local p = Instance.new("UIPadding")
+    p.PaddingTop, p.PaddingBottom = UDim.new(0, 4), UDim.new(0, 4)
+    p.PaddingLeft, p.PaddingRight = UDim.new(0, 6), UDim.new(0, 8)
+    p.Parent = conScroll
+end
 
--- redesenha no maximo 4x por segundo e desce para a ultima linha
-local conDirty = false
+local KIND_COLOR = {
+    TELEPORTE = Color3.fromRGB(120, 180, 255), LISTA = Color3.fromRGB(170, 170, 190),
+    RESERVA = Color3.fromRGB(190, 160, 255), CLIMA = Color3.fromRGB(110, 220, 150),
+    DISCORD = Color3.fromRGB(255, 200, 100), STATUS = Color3.fromRGB(210, 215, 230),
+}
+local function lineColor(line)
+    if line:find("falh", 1, true) or line:find("limitou", 1, true) or line:find("erro", 1, true) then
+        return Color3.fromRGB(255, 120, 120)
+    end
+    local kind = line:match("%[(%u+)%]")
+    return KIND_COLOR[kind] or Color3.fromRGB(200, 210, 230)
+end
+
+-- uma etiqueta por linha (assim a barra de rolagem cresce certo)
+local conDirty, follow = true, true
 function UI.pushLog()
     conDirty = true
 end
+-- se voce subir a rolagem, para de descer sozinho; voltando para o fim, volta a seguir
+connect(conScroll:GetPropertyChangedSignal("CanvasPosition"), function()
+    local bottom = conScroll.AbsoluteCanvasSize.Y - conScroll.AbsoluteWindowSize.Y
+    follow = conScroll.CanvasPosition.Y >= bottom - 30
+end)
+connect(search:GetPropertyChangedSignal("Text"), function() conDirty = true end)
+
 task.spawn(function()
     while not unloaded do
         if conDirty and con.Visible then
             conDirty = false
-            local from = math.max(1, #LOGS - 150)
-            conText.Text = table.concat(LOGS, "\n", from, #LOGS)
-            task.defer(function()
-                conScroll.CanvasPosition = Vector2.new(0, math.max(0, conScroll.AbsoluteCanvasSize.Y))
-            end)
+            for _, c in ipairs(conScroll:GetChildren()) do
+                if c:IsA("TextLabel") then c:Destroy() end
+            end
+            local q = search.Text:lower()
+            local shown = {}
+            for i = #LOGS, 1, -1 do
+                local line = LOGS[i]
+                if q == "" or line:lower():find(q, 1, true) then
+                    table.insert(shown, 1, line)
+                    if #shown >= 150 then break end
+                end
+            end
+            for i, line in ipairs(shown) do
+                local l = Instance.new("TextLabel")
+                l.Size = UDim2.new(1, 0, 0, 0)
+                l.AutomaticSize = Enum.AutomaticSize.Y
+                l.BackgroundTransparency = 1
+                l.Text = line
+                l.TextColor3 = lineColor(line)
+                l.Font = Enum.Font.Code
+                l.TextSize = 11
+                l.TextWrapped = true
+                l.TextXAlignment = Enum.TextXAlignment.Left
+                l.LayoutOrder = i
+                l.Parent = conScroll
+            end
+            if follow then
+                task.wait() -- deixa a rolagem calcular o tamanho novo
+                conScroll.CanvasPosition = Vector2.new(0, 1e7) -- vai para o fim
+            end
         end
         task.wait(0.25)
     end
@@ -947,7 +1035,7 @@ end)
 
 conButton("LIMPAR", -186, 56, nil, function()
     table.clear(LOGS)
-    conText.Text = ""
+    conDirty = true
 end)
 conButton("COPIAR", -126, 56, nil, function()
     if setclipboard then pcall(setclipboard, table.concat(LOGS, "\n")) end
