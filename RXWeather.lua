@@ -6,7 +6,7 @@
 -- LINKS FIXOS (so mudam aqui no codigo; o painel nao edita)
 ----------------------------------------------------------------
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v3.4"
+local VERSION = "v3.8"
 
 ----------------------------------------------------------------
 -- INICIO RAPIDO: so espera o basico do jogo existir
@@ -22,6 +22,21 @@ while not player do
 end
 local playerGui = player:WaitForChild("PlayerGui", 30)
 if not playerGui then return end
+
+-- contas que NAO carregam o script: so descarregam o que estiver aberto
+local BLOCKED = {reflex_r7 = true}
+if BLOCKED[player.Name:lower()] then
+    pcall(function()
+        local g = getgenv and getgenv()
+        if g and g.RXW_Unload then g.RXW_Unload() end
+    end)
+    pcall(function()
+        local old = playerGui:FindFirstChild("RXWeather")
+        if old then old:Destroy() end
+    end)
+    pcall(function() game:GetService("RunService"):Set3dRenderingEnabled(true) end)
+    return
+end
 
 -- uma copia por servidor: se ja tem a janela desta versao aberta aqui, nao abre outra
 do
@@ -55,6 +70,8 @@ local S = {
     hopGap = 3,          -- intervalo minimo entre trocas (s)
     expireMin = 30,      -- apaga servidores do cache depois de X minutos (0 = nunca)
     onlyTarget = false,  -- lista mostra so servidores com o clima procurado
+    noRender = true,     -- nao desenha o mundo 3D (maximo de FPS; a interface continua)
+    fpsCap = 0,          -- limite de FPS (0 = sem limite)
     onFound = true,      -- Discord quando achar
     onEach = false,      -- Discord de cada servidor checado
     mention = false,     -- @everyone
@@ -64,6 +81,8 @@ local S = {
     savedAt = 0,
     parFix = false,
     servers = {},        -- cache: [JobId] = {w = clima, t = os.time(), hit = bool, note = texto, p = jogadores}
+    tomb = {},           -- servidores removidos do cache por voce: [JobId] = quando (vale para a equipe)
+    clearedAt = 0,       -- "apagar tudo": tudo checado antes disso some para a equipe
 }
 
 local function load(tbl)
@@ -111,6 +130,19 @@ local function connect(signal, fn)
 end
 
 local UI = {msg = "Pronto"}
+
+-- MAXIMO DE FPS: para de desenhar o mundo 3D (a tela fica preta, mas a interface e o
+-- clima do topo continuam) e baixa a qualidade grafica
+local RunService = game:GetService("RunService")
+local function applyRender()
+    pcall(function() RunService:Set3dRenderingEnabled(not S.noRender) end)
+    if S.noRender then
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+    end
+    local cap = (tonumber(S.fpsCap) or 0) > 0 and S.fpsCap or 1000
+    pcall(function() if setfpscap then setfpscap(cap) end end)
+end
+applyRender()
 -- CONSOLE: tudo que acontece vai para a janela "RX CONSOLE" (ultimas 300 linhas)
 local LOGS = {}
 local function clog(kind, text)
@@ -134,6 +166,9 @@ end
 
 local function cleanCache()
     local n = 0
+    for job, t in pairs(S.tomb) do
+        if os.time() - (tonumber(t) or 0) > 86400 then S.tomb[job] = nil end
+    end
     for job, rec in pairs(S.servers) do
         if type(rec) ~= "table" or expired(rec) then
             S.servers[job] = nil
@@ -143,12 +178,154 @@ local function cleanCache()
     return n
 end
 
+----------------------------------------------------------------
+-- EQUIPE: varias contas (varios Roblox) trabalhando juntas
+-- Cada conta grava RXTeam_<id>.json na pasta workspace do Xeno (o mesmo para todas):
+-- servidor atual, para qual servidor esta indo, estado e o cache dela.
+-- Todas leem os arquivos das outras: ninguem entra no servidor de outra conta,
+-- nem no que outra esta indo, nem no que esta no cache de qualquer uma.
+-- So UMA conta (a lider) pede a lista de servidores; as outras usam a reserva dela.
+----------------------------------------------------------------
+local Team = {me = tostring(player.UserId), members = {}, claim = "", claimAt = 0,
+    state = "parado", weather = "?"}
+local TEAM_PREFIX, TEAM_INDEX = "RXTeam_", "RXTeam_index.json"
+local ALIVE = 20 -- segundos sem sinal = conta parada
+
+local function readJson(path)
+    local ok, raw = pcall(readfile, path)
+    if not ok or type(raw) ~= "string" or raw == "" then return nil end
+    local ok2, d = pcall(function() return Http:JSONDecode(raw) end)
+    return ok2 and d or nil
+end
+
+function Team.ids()
+    local ids = {[Team.me] = true}
+    pcall(function()
+        for _, p in ipairs(listfiles("")) do
+            local id = tostring(p):match(TEAM_PREFIX .. "(%d+)%.json")
+            if id then ids[id] = true end
+        end
+    end)
+    local idx = readJson(TEAM_INDEX)
+    local changed = type(idx) ~= "table"
+    idx = type(idx) == "table" and idx or {}
+    for _, id in ipairs(idx) do ids[tostring(id)] = true end
+    if not table.find(idx, Team.me) then
+        table.insert(idx, Team.me)
+        changed = true
+    end
+    if changed and writefile then pcall(writefile, TEAM_INDEX, Http:JSONEncode(idx)) end
+    return ids
+end
+
+function Team.write()
+    if not writefile then return end
+    local data = {uid = Team.me, name = player.Name, job = game.JobId, claim = Team.claim,
+        claimAt = Team.claimAt, state = Team.state, weather = Team.weather, at = os.time(),
+        servers = S.servers, tomb = S.tomb, clearedAt = S.clearedAt, version = VERSION}
+    pcall(function() writefile(TEAM_PREFIX .. Team.me .. ".json", Http:JSONEncode(data)) end)
+end
+
+function Team.read()
+    local members = {}
+    for id in pairs(Team.ids()) do
+        if id ~= Team.me then
+            local d = readJson(TEAM_PREFIX .. id .. ".json")
+            if type(d) == "table" and os.time() - (tonumber(d.at) or 0) < 3600 then
+                d.alive = os.time() - (tonumber(d.at) or 0) < ALIVE
+                members[id] = d
+            end
+        end
+    end
+    Team.members = members
+end
+
+-- lider = conta ativa com o menor id (ela e quem pede a lista de servidores)
+function Team.leader()
+    local best = Team.me
+    for id, d in pairs(Team.members) do
+        if d.alive and tonumber(id) < tonumber(best) then best = id end
+    end
+    return best
+end
+function Team.isLeader() return Team.leader() == Team.me end
+
+-- outra conta esta neste servidor ou indo para ele?
+function Team.busy(job)
+    for _, d in pairs(Team.members) do
+        if d.alive then
+            if d.job == job then return true, d.name end
+            if d.claim == job and os.time() - (tonumber(d.claimAt) or 0) < 45 then return true, d.name end
+        end
+    end
+    return false
+end
+
+local function clearedAtAll()
+    local c = tonumber(S.clearedAt) or 0
+    for _, d in pairs(Team.members) do c = math.max(c, tonumber(d.clearedAt) or 0) end
+    return c
+end
+local function tombAt(job)
+    local t = tonumber(S.tomb[job]) or 0
+    for _, d in pairs(Team.members) do
+        if type(d.tomb) == "table" then t = math.max(t, tonumber(d.tomb[job]) or 0) end
+    end
+    return t
+end
+
+-- cache de TODA a equipe: [JobId] = {rec = registro, by = nome da conta}
+function Team.union()
+    local out, cleared = {}, clearedAtAll()
+    local function add(job, rec, by)
+        if type(rec) ~= "table" or expired(rec) then return end
+        local t = tonumber(rec.t) or 0
+        if t <= cleared or t <= tombAt(job) then return end
+        local cur = out[job]
+        if not cur or t > (tonumber(cur.rec.t) or 0) then out[job] = {rec = rec, by = by} end
+    end
+    for job, rec in pairs(S.servers) do add(job, rec, player.Name) end
+    for _, d in pairs(Team.members) do
+        if type(d.servers) == "table" then
+            for job, rec in pairs(d.servers) do add(job, rec, d.name or "?") end
+        end
+    end
+    return out
+end
+
+local unionCache, unionAt = {}, 0
+function Team.known(job)
+    if os.clock() - unionAt > 1 then
+        unionCache, unionAt = Team.union(), os.clock()
+    end
+    return unionCache[job] ~= nil
+end
+
+function Team.remove(job)
+    S.servers[job] = nil
+    S.tomb[job] = os.time()
+    unionAt = 0
+    save()
+    Team.write()
+end
+function Team.clearAll()
+    S.servers = {}
+    S.clearedAt = os.time()
+    unionAt = 0
+    save()
+    Team.write()
+end
+
+
 local function remember(job, weather, hit)
     S.servers[job] = {w = tostring(weather or "?"), t = os.time(), hit = hit and true or false,
         note = (S.servers[job] and S.servers[job].note) or "", p = #Players:GetPlayers()}
     save()
+    unionAt = 0
+    Team.write()
     if UI.refreshList then pcall(UI.refreshList) end
 end
+
 
 local function agoText(t)
     local d = os.time() - (tonumber(t) or 0)
@@ -204,12 +381,18 @@ local function sendWebhook(title, color, weather)
         return false
     end
     local job = game.JobId
+    -- nome da conta bem destacado: no texto da mensagem, no topo do card e no primeiro campo
+    local who = player.DisplayName ~= player.Name
+        and (player.DisplayName .. " (@" .. player.Name .. ")") or player.Name
     local body = {
-        content = S.mention and "@everyone" or nil,
+        content = (S.mention and "@everyone " or "") .. "**👤 " .. who .. "** — " .. title,
         embeds = {{
+            author = {name = "👤 Conta: " .. who,
+                url = "https://www.roblox.com/users/" .. player.UserId .. "/profile"},
             title = title,
             color = color,
             fields = {
+                {name = "👤 Conta que achou", value = "**" .. who .. "**"},
                 {name = "🔗 Join Server", value = "```lua\n" .. joinCode(game.PlaceId, job) .. "\n```"},
                 {name = "🌌 Clima", value = "`" .. tostring(weather or "?") .. "`", inline = true},
                 {name = "👥 Jogadores", value = "`" .. #Players:GetPlayers() .. "/" .. Players.MaxPlayers .. "`", inline = true},
@@ -314,18 +497,69 @@ end
 -- Percorre a lista INTEIRA de servidores publicos (pagina por pagina, 100 por pedido),
 -- no ritmo maximo que a API deixa: acelera enquanto da certo e freia quando ela limita.
 -- Cada servidor guarda quantos jogadores tem; so entra em quem tem vaga.
-local pool = {}          -- [JobId] = {t = quando viu, playing, max}
+local pool = {}          -- [JobId] = {t = quando viu (unix), playing, max}
 local tried = {}         -- servidores que ja tentou entrar nesta sessao
+
+-- relogio em segundos com fracao, igual em todos os servidores (os.clock nao serve entre servidores)
+local function now()
+    return DateTime.now().UnixTimestampMillis / 1000
+end
+
+-- O limite da API e por PC/conta e continua valendo quando voce troca de servidor.
+-- Por isso o ritmo aprendido, a pausa e a reserva ficam SALVOS e passam de um servidor
+-- para o outro: o servidor novo nao sai pedindo lista (que era o que estourava o limite).
+local POOL_FILE = "RXWeather_pool.json"
 local crawl = {
-    interval = 1.0,      -- tempo entre pedidos (ajusta sozinho)
-    cursor = nil,        -- proxima pagina
-    sort = "Asc",
-    pages = 0,           -- paginas lidas nesta volta
-    laps = 0,            -- voltas completas na lista
-    requests = 0, limited = 0,
-    cooldownUntil = 0,
-    lastOk = 0,
+    interval = 4,        -- segundos entre pedidos (aprende sozinho)
+    cursor = nil, sort = "Asc",
+    pages = 0,
+    lastReq = 0,         -- quando fez o ultimo pedido (unix)
+    cooldownUntil = 0,   -- pausa por limite ate (unix)
+    strikes = 0,         -- limites seguidos
+    okStreak = 0,        -- pedidos certos seguidos
 }
+local MIN_INTERVAL, MAX_INTERVAL = 1.5, 30
+
+pcall(function()
+    local ok, raw = pcall(readfile, POOL_FILE)
+    if not ok or type(raw) ~= "string" or raw == "" then return end
+    local d = Http:JSONDecode(raw)
+    if type(d) ~= "table" then return end
+    for k in pairs(crawl) do
+        if d[k] ~= nil and type(d[k]) == type(crawl[k]) then crawl[k] = d[k] end
+    end
+    if type(d.cursor) == "string" then crawl.cursor = d.cursor end
+    if type(d.pool) == "table" then
+        local t = now()
+        for id, sv in pairs(d.pool) do
+            if type(sv) == "table" and t - (tonumber(sv.t) or 0) < 600 then
+                pool[id] = {t = tonumber(sv.t) or 0, playing = tonumber(sv.p) or 0, max = tonumber(sv.m) or 0}
+            end
+        end
+    end
+end)
+crawl.interval = math.clamp(tonumber(crawl.interval) or 4, MIN_INTERVAL, MAX_INTERVAL)
+
+local poolSaveQueued = false
+local function savePool()
+    if poolSaveQueued or not writefile or not Team.isLeader() then return end
+    poolSaveQueued = true
+    task.delay(1, function()
+        poolSaveQueued = false
+        local out, n = {}, 0
+        for id, sv in pairs(pool) do
+            n += 1
+            if n > 1500 then break end
+            out[id] = {t = sv.t, p = sv.playing, m = sv.max}
+        end
+        pcall(function()
+            writefile(POOL_FILE, Http:JSONEncode({
+                pool = out, cursor = crawl.cursor or "", sort = crawl.sort, interval = crawl.interval,
+                lastReq = crawl.lastReq, cooldownUntil = crawl.cooldownUntil, strikes = crawl.strikes,
+            }))
+        end)
+    end)
+end
 
 -- baixa um link: HttpGet do jogo; se falhar, pelo request() do executor
 local function httpGet(url)
@@ -340,10 +574,10 @@ local function httpGet(url)
 end
 
 local function poolStats()
-    local total, free, now = 0, 0, os.clock()
+    local total, free, t = 0, 0, now()
     for id, sv in pairs(pool) do
-        if now - sv.t > 300 then
-            pool[id] = nil
+        if t - sv.t > 600 then
+            pool[id] = nil -- mais de 10 min: a lotacao ja mudou
         else
             total += 1
             if sv.max <= 0 or sv.playing < sv.max then free += 1 end
@@ -352,12 +586,12 @@ local function poolStats()
     return total, free
 end
 
--- um pedido: devolve true (ok), false (limitado) ou nil (erro)
+-- um pedido: true (ok), false (limite da API) ou nil (erro de rede)
 local function fetchNext()
     local url = string.format(
         "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100&excludeFullGames=true%s",
-        game.PlaceId, crawl.sort, crawl.cursor and ("&cursor=" .. crawl.cursor) or "")
-    crawl.requests += 1
+        game.PlaceId, crawl.sort, (crawl.cursor and crawl.cursor ~= "") and ("&cursor=" .. crawl.cursor) or "")
+    crawl.lastReq = now()
     local body, err = httpGet(url)
     if not body then
         clog("LISTA", "falhou: " .. tostring(err))
@@ -365,57 +599,76 @@ local function fetchNext()
     end
     local ok2, data = pcall(function() return Http:JSONDecode(body) end)
     if not ok2 or type(data) ~= "table" or type(data.data) ~= "table" then
-        return false -- {"errors":[{"code":0}]} = limite da API
+        return false
     end
-    local now = os.clock()
-    local free = 0
+    local t, free = now(), 0
     for _, sv in ipairs(data.data) do
         if type(sv.id) == "string" then
             local p, m = tonumber(sv.playing) or 0, tonumber(sv.maxPlayers) or 0
-            pool[sv.id] = {t = now, playing = p, max = m}
+            pool[sv.id] = {t = t, playing = p, max = m}
             if m <= 0 or p < m then free += 1 end
         end
     end
     crawl.pages += 1
-    local total, freeAll = poolStats()
-    clog("LISTA", string.format("pág. %d: %d servidores (%d com vaga)  •  reserva %d (%d com vaga)",
-        crawl.pages, #data.data, free, total, freeAll))
     if type(data.nextPageCursor) == "string" then
         crawl.cursor = data.nextPageCursor
     else
-        -- chegou no fim da lista: comeca de novo (alterna a ordem)
-        crawl.laps += 1
         clog("LISTA", string.format("lista completa lida (%d páginas)", crawl.pages))
         crawl.cursor, crawl.pages = nil, 0
         crawl.sort = crawl.sort == "Asc" and "Desc" or "Asc"
     end
+    local total, freeAll = poolStats()
+    clog("LISTA", string.format("pág. %d: %d servidores (%d com vaga)  •  reserva %d (%d com vaga)",
+        crawl.pages, #data.data, free, total, freeAll))
     return true
 end
 
--- quanto mais servidores livres ja tem na reserva, mais devagar varre (economiza o limite)
+-- so pede quando precisa: reserva com poucos servidores livres
 local function wantMore()
     local _, free = poolStats()
-    return free < 400 or os.clock() - crawl.lastOk > 60
+    return free < 300
 end
 
+-- VARREDURA: respeita o ritmo aprendido e a pausa (mesmo vindo de outro servidor)
+--  * deu certo 3x seguidas: diminui 5% o intervalo (vai achando o maximo)
+--  * limite: aumenta 50% o intervalo e pausa 15s, 30s, 60s... (ate 2 min)
 task.spawn(function()
     while not unloaded do
-        if os.clock() >= crawl.cooldownUntil and wantMore() then
+        local t = now()
+        local nextAt = math.max(crawl.lastReq + crawl.interval, crawl.cooldownUntil)
+        if not Team.isLeader() then
+            -- nao e a lider: so le a reserva que a lider salva
+            if t - (crawl.reloadAt or 0) > 4 then
+                crawl.reloadAt = t
+                local d = readJson(POOL_FILE)
+                if type(d) == "table" and type(d.pool) == "table" then
+                    for id, sv in pairs(d.pool) do
+                        if type(sv) == "table" and not tried[id] and t - (tonumber(sv.t) or 0) < 600 then
+                            pool[id] = {t = tonumber(sv.t) or 0, playing = tonumber(sv.p) or 0, max = tonumber(sv.m) or 0}
+                        end
+                    end
+                end
+            end
+        elseif t >= nextAt and wantMore() then
             local r = fetchNext()
             if r == true then
-                crawl.lastOk = os.clock()
-                crawl.interval = math.max(0.4, crawl.interval * 0.9) -- deu certo: acelera
+                crawl.strikes = 0
+                crawl.okStreak += 1
+                if crawl.okStreak >= 3 then
+                    crawl.okStreak = 0
+                    crawl.interval = math.max(MIN_INTERVAL, crawl.interval * 0.95)
+                end
             elseif r == false then
-                crawl.limited += 1
-                local pause = math.min(60, 4 * crawl.limited)
-                crawl.cooldownUntil = os.clock() + pause
-                crawl.interval = math.min(5, crawl.interval * 1.6) -- limitou: freia
-                clog("LISTA", string.format("API limitou, pausa de %ds (ritmo agora %.1fs por pedido)",
-                    pause, crawl.interval))
+                crawl.okStreak = 0
+                crawl.strikes += 1
+                crawl.interval = math.min(MAX_INTERVAL, crawl.interval * 1.5)
+                local pause = math.min(120, 15 * 2 ^ (crawl.strikes - 1))
+                crawl.cooldownUntil = now() + pause
+                clog("LISTA", string.format("API limitou: pausa %ds, ritmo agora %.1fs por pedido", pause, crawl.interval))
             end
-            if r == true then crawl.limited = math.max(0, crawl.limited - 1) end
+            savePool()
         end
-        task.wait(crawl.interval)
+        task.wait(0.25)
     end
 end)
 
@@ -423,11 +676,12 @@ end)
 local lastWhy = ""
 local function bestFromPool()
     local best, bestFree, loose, looseFree
-    local why = {cache = 0, tentado = 0, cheio = 0, poucasVagas = 0}
+    local why = {cache = 0, tentado = 0, cheio = 0, poucasVagas = 0, equipe = 0}
     poolStats() -- limpa os velhos
     for id, sv in pairs(pool) do
         if id == game.JobId then
-        elseif S.servers[id] then why.cache += 1
+        elseif Team.known(id) then why.cache += 1
+        elseif Team.busy(id) then why.equipe += 1
         elseif tried[id] then why.tentado += 1
         else
             local free = (sv.max > 0) and (sv.max - sv.playing) or 99
@@ -441,8 +695,8 @@ local function bestFromPool()
             end
         end
     end
-    lastWhy = string.format("descartados: cache %d, já tentados %d, cheios %d, poucas vagas %d",
-        why.cache, why.tentado, why.cheio, why.poucasVagas)
+    lastWhy = string.format("descartados: cache %d, outra conta %d, já tentados %d, cheios %d, poucas vagas %d",
+        why.cache, why.equipe, why.tentado, why.cheio, why.poucasVagas)
     return best or loose, (best and bestFree) or looseFree
 end
 
@@ -450,8 +704,8 @@ local function pickServer()
     cleanCache()
     local t0 = os.clock()
     local id, free = bestFromPool()
-    -- reserva vazia: espera a varredura trazer servidores (ate 20s)
-    while not id and os.clock() - t0 < 20 and not unloaded do
+    -- reserva vazia: espera a varredura trazer servidores (ate 30s)
+    while not id and os.clock() - t0 < 30 and not unloaded do
         task.wait(0.5)
         id, free = bestFromPool()
     end
@@ -475,6 +729,9 @@ local function hop(manual)
             if S.hopDelay > 0 then task.wait(S.hopDelay) end
             tried[id] = true
             pool[id] = nil
+            savePool()
+            Team.claim, Team.claimAt, Team.state = id, os.time(), "trocando"
+            Team.write()
             setStatus("Trocando para " .. id:sub(1, 8) .. "...")
             if safeTeleport(game.PlaceId, id) then break end
             remember(id, "não entrou", false) -- nao tenta esse de novo agora
@@ -494,9 +751,11 @@ local function hunt()
     local t0 = os.clock()
     while S.hunting and not unloaded do
         local w = readWeather()
+        Team.state, Team.weather = "procurando", w or "?"
         local elapsed = os.clock() - t0
         if isTarget(w) then
             clog("CLIMA", "ACHOU " .. w .. " em " .. game.JobId)
+            Team.state = "ACHOU " .. w
             remember(game.JobId, w, true)
             setStatus("ACHOU " .. w .. "!")
             if S.onFound then task.spawn(sendWebhook, "🌌 " .. w .. " encontrado!", 0x57F287, w) end
@@ -794,6 +1053,10 @@ num("Vagas livres mínimas", "Só entra em servidor com essas vagas", "minFree",
 num("Intervalo entre trocas (s)", "Menor = mais rápido (muito baixo o Roblox recusa)", "hopGap", 1)
 bigButton("TROCAR DE SERVIDOR AGORA", nil, function() hop(true) end)
 
+section("DESEMPENHO", "Para várias contas abertas: menos uso de PC e mais FPS.")
+toggle("Não renderizar o mundo (máx FPS)", "Tela preta; interface e clima continuam funcionando", "noRender", applyRender)
+num("Limite de FPS (0 = sem limite)", "Baixo (ex.: 15) economiza PC com várias contas", "fpsCap", 5, applyRender)
+
 section("DISCORD", "O link do webhook fica fixo no script.")
 toggle("Avisar quando achar", "Manda Join Server, clima, jogadores e link", "onFound")
 toggle("Avisar cada servidor checado", "Uma mensagem por servidor visitado", "onEach")
@@ -810,8 +1073,40 @@ end)
 joinBox.PlaceholderText = "cole aqui"
 bigButton("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
 
+section("EQUIPE (CONTAS)",
+    "Todas as contas com o RX WEATHER aberto. ★ = líder (pede a lista de servidores). Nenhuma entra no servidor de outra nem nos do cache.")
+UI.teamLabel = label(body, "Só esta conta por enquanto", 11, C.text, Enum.Font.Code)
+UI.teamLabel.Size = UDim2.new(1, -6, 0, 0)
+UI.teamLabel.AutomaticSize = Enum.AutomaticSize.Y
+UI.teamLabel.BackgroundColor3 = C.item
+UI.teamLabel.BackgroundTransparency = 0
+corner(UI.teamLabel, 7)
+do
+    local p = Instance.new("UIPadding")
+    p.PaddingTop, p.PaddingBottom = UDim.new(0, 6), UDim.new(0, 6)
+    p.PaddingLeft, p.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+    p.Parent = UI.teamLabel
+end
+place(UI.teamLabel)
+
+function UI.refreshTeam()
+    local lines = {}
+    local leader = Team.leader()
+    local function line(id, name, state, weather, job, at, alive)
+        table.insert(lines, string.format("%s %s  •  %s  •  %s  •  %s%s",
+            id == leader and "★" or (alive and "●" or "○"), tostring(name), tostring(state),
+            tostring(weather), tostring(job or ""):sub(1, 8),
+            alive and "" or ("  (parada há " .. agoText(at) .. ")")))
+    end
+    line(Team.me, player.Name .. " (você)", Team.state, Team.weather, game.JobId, os.time(), true)
+    for id, d in pairs(Team.members) do
+        line(id, d.name, d.state, d.weather, d.job, d.at, d.alive)
+    end
+    UI.teamLabel.Text = table.concat(lines, "\n")
+end
+
 section("SERVIDORES SALVOS (CACHE)",
-    "Servidores já checados: não entra neles de novo até apagar. Clique em Entrar, Editar (anotação) ou X (remover).")
+    "Servidores já checados por TODAS as contas: nenhuma entra neles até apagar. Entrar, Editar (anotação) ou X (remover para a equipe).")
 num("Apagar depois de (min)", "0 = nunca apaga sozinho", "expireMin", 5, function()
     cleanCache()
     if UI.refreshList then UI.refreshList() end
@@ -823,15 +1118,19 @@ UI.cacheInfo = label(body, "", 10, C.sub, Enum.Font.Gotham)
 UI.cacheInfo.Size = UDim2.new(1, -6, 0, 16)
 place(UI.cacheInfo)
 bigButton("APAGAR OS SEM O CLIMA PROCURADO", nil, function()
-    for job, rec in pairs(S.servers) do
-        if not rec.hit and not isTarget(rec.w) then S.servers[job] = nil end
+    for job, e in pairs(Team.union()) do
+        if not e.rec.hit and not isTarget(e.rec.w) then
+            S.servers[job] = nil
+            S.tomb[job] = os.time()
+        end
     end
+    unionAt = 0
     save()
+    Team.write()
     UI.refreshList()
 end)
-bigButton("APAGAR TUDO", C.danger, function()
-    S.servers = {}
-    save()
+bigButton("APAGAR TUDO (EQUIPE TODA)", C.danger, function()
+    Team.clearAll()
     UI.refreshList()
 end)
 
@@ -852,14 +1151,13 @@ function UI.refreshList()
         if c:IsA("GuiObject") then c:Destroy() end
     end
     local rows, total, hits = {}, 0, 0
-    for job, rec in pairs(S.servers) do
-        if type(rec) == "table" then
-            total += 1
-            local good = rec.hit or isTarget(rec.w)
-            if good then hits += 1 end
-            if not S.onlyTarget or good then
-                table.insert(rows, {job = job, rec = rec, good = good})
-            end
+    for job, u in pairs(Team.union()) do
+        local rec = u.rec
+        total += 1
+        local good = rec.hit or isTarget(rec.w)
+        if good then hits += 1 end
+        if not S.onlyTarget or good then
+            table.insert(rows, {job = job, rec = rec, good = good, by = u.by})
         end
     end
     table.sort(rows, function(a, b)
@@ -881,7 +1179,8 @@ function UI.refreshList()
         t1.Size = UDim2.new(1, -150, 0, 16)
         t1.Position = UDim2.fromOffset(8, 4)
         t1.TextTruncate = Enum.TextTruncate.AtEnd
-        local extra = "há " .. agoText(e.rec.t) .. (e.rec.p and ("  •  " .. e.rec.p .. " jog.") or "")
+        local extra = "há " .. agoText(e.rec.t) .. "  •  " .. tostring(e.by)
+            .. (e.rec.p and ("  •  " .. e.rec.p .. " jog.") or "")
             .. ((e.rec.note and e.rec.note ~= "") and ("  •  " .. e.rec.note) or "")
         local t2 = label(r, extra, 9, C.sub, Enum.Font.Gotham)
         t2.Size = UDim2.new(1, -150, 0, 14)
@@ -905,14 +1204,19 @@ function UI.refreshList()
             corner(box, 6)
             box:CaptureFocus()
             box.FocusLost:Connect(function()
+                if not S.servers[e.job] then
+                    S.servers[e.job] = {w = e.rec.w, t = e.rec.t, hit = e.rec.hit, p = e.rec.p, note = ""}
+                end
+                S.servers[e.job].note = box.Text
                 e.rec.note = box.Text
+                unionAt = 0
+                Team.write()
                 save()
                 UI.refreshList()
             end)
         end)
         smallButton(r, "X", C.danger, 28, -34, function()
-            S.servers[e.job] = nil
-            save()
+            Team.remove(e.job)
             UI.refreshList()
         end)
     end
@@ -1082,6 +1386,7 @@ local function unload()
     if unloaded then return end
     save()
     unloaded = true
+    pcall(function() RunService:Set3dRenderingEnabled(true) end)
     for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
     pcall(function() gui:Destroy() end)
     genv.RXW_Unload = nil
@@ -1167,8 +1472,10 @@ task.spawn(function()
         pcall(function()
             local w = readWeather()
             local total, free = poolStats()
-            statusBox.Text = string.format("Clima aqui: %s\nProcurado: %s\nReserva: %d servidores (%d com vaga)  •  %.1fs/pedido\n%s",
-                w or "carregando...", S.target, total, free, crawl.interval, UI.msg)
+            local cd = crawl.cooldownUntil - now()
+            statusBox.Text = string.format("Clima aqui: %s\nProcurado: %s\nReserva: %d servidores (%d com vaga)  •  %.1fs/pedido%s\n%s",
+                w or "carregando...", S.target, total, free, crawl.interval,
+                cd > 0 and string.format("  •  pausa %ds", math.ceil(cd)) or "", UI.msg)
             n += 1
             if n % 30 == 0 then -- a cada ~30s apaga os vencidos e atualiza os tempos
                 if cleanCache() > 0 then save() end
@@ -1180,5 +1487,26 @@ task.spawn(function()
 end)
 
 clog("INICIO", VERSION .. " carregado no servidor " .. game.JobId)
+Team.claim, Team.state = "", S.hunting and "procurando" or "parado"
+task.spawn(function()
+    local lastLeader
+    while not unloaded do
+        pcall(function()
+            Team.weather = readWeather() or Team.weather
+            if not S.hunting and not Team.state:find("ACHOU", 1, true) then Team.state = "parado" end
+            Team.read()
+            Team.write()
+            unionAt = 0
+            local leader = Team.leader()
+            if leader ~= lastLeader then
+                clog("EQUIPE", leader == Team.me and "esta conta é a líder (pede a lista de servidores)"
+                    or ("líder: " .. tostring((Team.members[leader] or {}).name or leader)))
+                lastLeader = leader
+            end
+            if UI.refreshTeam then UI.refreshTeam() end
+        end)
+        task.wait(2)
+    end
+end)
 if S.hunting then task.spawn(hunt) end
 print("[RX WEATHER] " .. VERSION .. " carregado")
