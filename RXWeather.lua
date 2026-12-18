@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.2"
+local VERSION = "v1.3"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -107,7 +107,10 @@ end
 
 local UI = {}          -- referencias da tela
 local function setStatus(text)
-    if UI.status then UI.status.Text = text end
+    UI.msg = text
+    if UI.status then
+        UI.status.Text = "Clima aqui: " .. tostring(UI.weather or "?") .. "\n" .. text
+    end
 end
 
 step("2/12 leitura do clima")
@@ -447,8 +450,8 @@ do
 end
 
 local win = Instance.new("Frame")
-win.Size = UDim2.fromOffset(330, 420)
-win.Position = UDim2.new(0.5, -165, 0, 70)
+win.Size = UDim2.fromOffset(280, 250)
+win.Position = UDim2.new(0.5, -140, 0, 70)
 win.BackgroundColor3 = C.bg
 win.Parent = gui
 corner(win, 12)
@@ -637,98 +640,27 @@ local function button(text, color, callback)
     return b
 end
 
-step("9/12 painel: clima e procura")
--- conteudo
-section("CLIMA")
-UI.now = info("Clima aqui: ...", C.text)
-UI.status = info("Pronto", C.on)
-
-section("PROCURAR")
+step("9/12 painel")
+-- painel super simples: status, clima procurado, procurar, trocar, entrar
+UI.status = info("Clima aqui: ...", C.text)
 input("Clima procurado", S.target, function(t, box)
     if t ~= "" then S.target = t end
     box.Text = S.target
     save()
 end)
-UI.huntToggle = toggle("Procurar (troca de servidor sozinho)", S.hunting, function(v)
+UI.huntToggle = toggle("Procurar", S.hunting, function(v)
     S.hunting = v
     save()
-    if v then task.spawn(hunt) else setStatus("Procura desligada") end
+    if v then task.spawn(hunt) end
 end)
-toggle("Continuar trocando depois de achar", S.keepGoing, function(v) S.keepGoing = v save() end)
-input("Esperar o clima no máximo (s)", S.waitTime, function(t, box)
-    local n = tonumber(t)
-    if n and n >= 3 and n <= 120 then S.waitTime = n end
-    box.Text = tostring(S.waitTime)
-    save()
-end)
-button("TROCAR DE SERVIDOR AGORA", nil, function() hop(true) end)
-button("LIMPAR SERVIDORES VISITADOS", C.danger, function()
-    S.visited, S.history = {}, {}
-    save()
-    if UI.refresh then UI.refresh() end
-end)
-
-step("10/12 painel: discord e servidores")
-section("DISCORD")
-info(WEBHOOK_URL ~= "" and "Webhook: configurado no script" or
-    "Webhook: sem link (coloque em WEBHOOK_URL no começo do script)", WEBHOOK_URL ~= "" and C.on or C.danger)
-toggle("Avisar quando achar", S.onFound, function(v) S.onFound = v save() end)
-toggle("Avisar também cada servidor checado", S.onEach, function(v) S.onEach = v save() end)
-toggle("Marcar @everyone", S.mention, function(v) S.mention = v save() end)
-button("TESTAR WEBHOOK", C.accent, function()
-    if sendWebhook("Teste - servidor atual", 0xFEE75C, readWeather()) then setStatus("Webhook enviado") end
-end)
-
-section("ENTRAR EM SERVIDOR")
-local joinBox = input("JobId, código ou link", "", function() end)
+button("TROCAR DE SERVIDOR", nil, function() hop(true) end)
+local joinBox = input("Entrar (JobId/link)", "", function() end)
 joinBox.PlaceholderText = "cole aqui"
 button("ENTRAR", C.on, function() joinServer(joinBox.Text) end)
-button("COLAR E ENTRAR", nil, function()
-    local ok, t = pcall(function() return getclipboard and getclipboard() end)
-    if ok and type(t) == "string" and t ~= "" then
-        joinBox.Text = t
-        joinServer(t)
-    else
-        setStatus("O executor não deixa ler a área de transferência: cole no campo")
-    end
-end)
-button("COPIAR CÓDIGO DESTE SERVIDOR", nil, function()
-    if setclipboard then pcall(setclipboard, joinCode()) setStatus("Código copiado") end
-end)
-
-step("11/12 painel: auto executar e listas")
-section("AUTO EXECUTAR")
-toggle("Executar de novo ao trocar de servidor", S.autoExec, function(v) S.autoExec = v save() end)
-input("Esperar no servidor novo (s)", S.execDelay, function(t, box)
-    local n = tonumber(t)
-    if n and n >= 0 and n <= 60 then S.execDelay = n end
-    box.Text = tostring(S.execDelay)
-    save()
-end)
-info(queueFn() and ("Link do script (fixo): " .. SCRIPT_URL)
-    or "Seu executor não tem queue_on_teleport: coloque o loadstring na pasta autoexec do Xeno.",
-    queueFn() and C.sub or C.danger)
-
-section("ENCONTRADOS")
-UI.foundLabel = info("Nenhum ainda")
-section("ÚLTIMOS SERVIDORES")
-UI.historyLabel = info("Nenhum ainda")
-
-function UI.refresh()
-    local f = {}
-    for i = #S.found, math.max(1, #S.found - 7), -1 do
-        local e = S.found[i]
-        table.insert(f, string.format("%s  %s  %s", e.t or "", tostring(e.weather), (e.job or ""):sub(1, 8)))
-    end
-    UI.foundLabel.Text = #f > 0 and table.concat(f, "\n") or "Nenhum ainda"
-    local h = {"Checados: " .. #S.history}
-    for i = #S.history, math.max(1, #S.history - 7), -1 do
-        local e = S.history[i]
-        table.insert(h, string.format("%s  %s  %s", e.t or "", (e.job or ""):sub(1, 8), tostring(e.weather)))
-    end
-    UI.historyLabel.Text = table.concat(h, "\n")
+if not queueFn() then
+    info("Para rodar sozinho em todo servidor: coloque o loadstring na pasta autoexec do Xeno.", C.danger)
 end
-UI.refresh()
+function UI.refresh() end
 
 step("12/12 botoes e minimizar")
 -- botoes do topo: X fecha (2 cliques), - minimiza para um quadradinho
@@ -810,11 +742,12 @@ if S.hunting then minimize() end
 ----------------------------------------------------------------
 -- LOOP DO PAINEL + CONTINUA A PROCURA DEPOIS DO TELEPORTE
 ----------------------------------------------------------------
+UI.msg = "Pronto"
 task.spawn(function()
     task.wait(3)
     while not unloaded do
-        UI.now.Text = "Clima aqui: " .. (readWeather() or "não detectado") .. "   •   procurado: " .. S.target
-        task.wait(2)
+        UI.status.Text = "Clima aqui: " .. (readWeather() or "?") .. "\n" .. tostring(UI.msg)
+        task.wait(1)
     end
 end)
 
