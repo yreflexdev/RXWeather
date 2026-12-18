@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v2.0"
+local VERSION = "v2.1"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -92,6 +92,12 @@ local S = {
     found = {},            -- servidores onde achou
 }
 
+-- valores padrao desta versao (para o reset unico abaixo)
+local DEFAULTS = {}
+for k, v in pairs(S) do
+    if type(v) ~= "table" then DEFAULTS[k] = v end
+end
+
 -- carrega tudo que foi salvo (sem depender de isfile, que alguns executores nao tem)
 S.cfgVer = 0
 S.winX, S.winY = -1, -1     -- posicao da janela (-1 = padrao)
@@ -121,9 +127,13 @@ end)
 
 -- so na primeira vez com esta versao: a espera antiga (12s) sobe para 25s.
 -- Depois disso vale o que voce escolher (antes isso resetava todo carregamento).
-if S.cfgVer < 2 then
-    if (tonumber(S.execDelay) or 0) < 20 then S.execDelay = 25 end
-    S.cfgVer = 2
+local CFG_VERSION = 3
+if S.cfgVer < CFG_VERSION then
+    -- atualizacao: todos os valores voltam para os novos padroes UMA vez
+    -- (servidores visitados/historico continuam). Depois disso, o que voce editar fica salvo.
+    for k, v in pairs(DEFAULTS) do S[k] = v end
+    S.winX, S.winY, S.joinText = -1, -1, ""
+    S.cfgVer = CFG_VERSION
 end
 
 -- salva no arquivo do executor (pasta workspace do Xeno): RXWeather.json
@@ -215,11 +225,11 @@ local function queueSelf(force)
     -- primeiro a copia salva no PC (nao precisa de internet no meio do carregamento);
     -- se nao tiver, baixa do GitHub
     -- (copia de outra versao e ignorada: uma copia velha voltava os valores salvos)
+    -- sempre a versao mais nova do GitHub; a copia do PC so se a internet falhar
     local src = string.format(
-        'local ok, s = pcall(readfile, %q) ' ..
-        'if not ok or type(s) ~= "string" or not s:find(%q, 1, true) then ' ..
-        'ok, s = pcall(function() return game:HttpGet(%q .. "?t=" .. tostring(tick())) end) end',
-        CACHE, 'local VERSION = "' .. VERSION .. '"', SCRIPT_URL)
+        'local ok, s = pcall(function() return game:HttpGet(%q .. "?t=" .. tostring(tick())) end) ' ..
+        'if not ok or type(s) ~= "string" or not s:find("RX WEATHER", 1, true) then ok, s = pcall(readfile, %q) end',
+        SCRIPT_URL, CACHE)
     local code = table.concat({
         "task.spawn(function()",
         " if not game:IsLoaded() then game.Loaded:Wait() end",
@@ -911,7 +921,7 @@ end
 task.delay(5, function()
     if unloaded or not writefile then return end
     local ok, src = pcall(function() return game:HttpGet(SCRIPT_URL .. "?t=" .. tostring(tick())) end)
-    if ok and type(src) == "string" and src:find('local VERSION = "' .. VERSION .. '"', 1, true) then
+    if ok and type(src) == "string" and src:find("RX WEATHER", 1, true) then
         pcall(writefile, CACHE, src)
     end
 end)
