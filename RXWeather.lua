@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v2.1"
+local VERSION = "v2.2"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -768,7 +768,7 @@ local function num(title, key, lo, hi, stepBy)
     box.Parent = row
     corner(box, 6)
     local function set(n)
-        n = math.clamp(math.floor(n * 10 + 0.5) / 10, lo, hi)
+        n = math.floor(n * 100 + 0.5) / 100 -- sem limite: aceita qualquer numero
         S[key] = n
         box.Text = tostring(n)
         saveNow()
