@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v2.4"
+local VERSION = "v2.5"
 
 ----------------------------------------------------------------
 -- PROTECAO 1: uma execucao por vez (autoexec + fila + manual ao mesmo tempo)
@@ -31,24 +31,31 @@ end
 ----------------------------------------------------------------
 local PHASE_FILE = "RXWeather_fase.json"
 local crashes = 0
+local teleCrash = false
 pcall(function()
     local okr, raw = pcall(readfile, PHASE_FILE)
     if okr and type(raw) == "string" and raw ~= "" then
         local d = game:GetService("HttpService"):JSONDecode(raw)
         if type(d) == "table" then
             crashes = tonumber(d.crashes) or 0
-            if d.phase == "boot" and os.time() - (tonumber(d.t) or 0) < 900 then
+            local recent = os.time() - (tonumber(d.t) or 0) < 300
+            if d.phase == "boot" and recent then
                 crashes += 1
-            elseif d.phase == "ready" or d.phase == "teleport" then
+            elseif d.phase == "teleport" and recent and d.target and d.target ~= game.JobId then
+                -- ia para outro servidor mas voltou num servidor diferente do destino:
+                -- o jogo fechou na hora do teleporte
+                crashes += 1
+                teleCrash = true
+            else
                 crashes = 0
             end
         end
     end
 end)
-local function setPhase(phase)
+local function setPhase(phase, target)
     pcall(function()
         writefile(PHASE_FILE, game:GetService("HttpService"):JSONEncode(
-            {phase = phase, t = os.time(), crashes = crashes}))
+            {phase = phase, t = os.time(), crashes = crashes, target = target}))
     end)
 end
 local SAFE = crashes >= 1 -- modo seguro: mais espera, menos coisas ao carregar
@@ -125,7 +132,7 @@ local S = {
     keepGoing = false,     -- depois de achar, continua trocando
     waitTime = 10,         -- espera maxima o clima aparecer (s)
     autoExec = true,       -- roda de novo ao trocar de servidor
-    useQueue = true,       -- usa queue_on_teleport (desligue se usar a pasta autoexec)
+    useQueue = false,      -- queue_on_teleport do Xeno crasha no teleporte: use a pasta autoexec
     execDelay = 25,        -- espera no servidor novo antes de rodar (s) (maior = menos crash)
     settle = 2,            -- depois que o clima aparece, espera isso antes de decidir (s)
     hopDelay = 0,          -- pausa antes de cada troca de servidor (s)
@@ -177,10 +184,16 @@ end)
 -- desliga a fila do executor (o queue_on_teleport do Xeno e o suspeito principal)
 if SAFE then
     if (tonumber(S.execDelay) or 0) < 40 then S.execDelay = 40 end
-    if crashes >= 2 then S.useQueue = false end
+    -- crash na hora do teleporte = queue_on_teleport do Xeno: desliga na hora
+    if crashes >= 2 or teleCrash then S.useQueue = false end
 end
 
-local CFG_VERSION = 3
+local CFG_VERSION = 4
+if S.cfgVer == 3 then
+    -- da 3 para a 4 so desliga a fila (o resto que voce editou continua)
+    S.useQueue = false
+    S.cfgVer = 4
+end
 if S.cfgVer < CFG_VERSION then
     -- atualizacao: todos os valores voltam para os novos padroes UMA vez
     -- (servidores visitados/historico continuam). Depois disso, o que voce editar fica salvo.
@@ -440,7 +453,7 @@ local function safeTeleport(placeId, jobId)
     end
     table.insert(teleTimes, os.clock())
     teleporting, teleFailed = true, false
-    setPhase("teleport")
+    setPhase("teleport", jobId)
     queueSelf(true)
     task.wait(0.5)
     local ok = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, player) end)
