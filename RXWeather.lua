@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.6"
+local VERSION = "v1.7"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -49,7 +49,8 @@ do
     local old = pg and pg:FindFirstChild("RXWeather")
     if old then
         local started = old:GetAttribute("startedAt")
-        if old:GetAttribute("jobId") == game.JobId and started and os.clock() - started < 20 then
+        if old:GetAttribute("jobId") == game.JobId and old:GetAttribute("version") == VERSION
+            and started and os.clock() - started < 20 then
             return -- acabou de carregar aqui (autoexec + fila ao mesmo tempo)
         end
     end
@@ -456,6 +457,7 @@ gui.ResetOnSpawn = false
 gui.DisplayOrder = 50
 gui:SetAttribute("jobId", game.JobId)
 gui:SetAttribute("startedAt", os.clock())
+gui:SetAttribute("version", VERSION)
 do
     local pg = player:WaitForChild("PlayerGui")
     local old = pg:FindFirstChild("RXWeather")
