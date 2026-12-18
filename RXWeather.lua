@@ -7,7 +7,7 @@
 ----------------------------------------------------------------
 local SCRIPT_URL = "https://raw.githubusercontent.com/yreflexdev/RXWeather/main/RXWeather.lua"
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583530181665103993/HNW7wjv6xg1985ldBQTHLqJL5ESg3RVORx5JjrjoqEKTgHukUI53kvzeQ0Jt8QgExkfV"
-local VERSION = "v1.7"
+local VERSION = "v1.8"
 
 ----------------------------------------------------------------
 -- ESPERA O JOGO CARREGAR (evita crash ao trocar de servidor)
@@ -21,11 +21,14 @@ do
     while os.clock() - t0 < 45 do
         local lp = Players.LocalPlayer
         local char = lp and lp.Character
-        if char and char:FindFirstChild("HumanoidRootPart") and lp:FindFirstChildOfClass("PlayerGui") then
+        local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+        -- AboveTopStrip = barra do topo do proprio jogo: so aparece com o jogo pronto
+        if char and char:FindFirstChild("HumanoidRootPart") and pg and pg:FindFirstChild("AboveTopStrip") then
             break
         end
         task.wait(0.5)
     end
+    task.wait(2)
 end
 
 -- carregamento leve: so pequenas pausas entre as partes
@@ -76,6 +79,7 @@ local S = {
     keepGoing = false,     -- depois de achar, continua trocando
     waitTime = 10,         -- espera maxima o clima aparecer (s)
     autoExec = true,       -- roda de novo ao trocar de servidor
+    useQueue = true,       -- usa queue_on_teleport (desligue se usar a pasta autoexec)
     execDelay = 25,        -- espera no servidor novo antes de rodar (s) (maior = menos crash)
     settle = 2,            -- depois que o clima aparece, espera isso antes de decidir (s)
     hopDelay = 0,          -- pausa antes de cada troca de servidor (s)
@@ -159,18 +163,18 @@ local function queueFn()
         or (fluxus and fluxus.queue_on_teleport)
 end
 
+local CACHE = "RXWeather_cache.lua"
+
 local function queueSelf(force)
-    if queued or not S.autoExec then return queued end
+    if queued or not S.autoExec or not S.useQueue then return queued end
     local q = queueFn()
     if not q then return false end
-    local src
-    if SCRIPT_URL:match("^https?://") then
-        src = string.format('local ok, s = pcall(function() return game:HttpGet(%q .. "?t=" .. tostring(tick())) end)', SCRIPT_URL)
-    elseif isfile and isfile("RXWeather.lua") then
-        src = 'local ok, s = pcall(readfile, "RXWeather.lua")'
-    else
-        return false
-    end
+    -- primeiro a copia salva no PC (nao precisa de internet no meio do carregamento);
+    -- se nao tiver, baixa do GitHub
+    local src = string.format(
+        'local ok, s = pcall(readfile, %q) if not ok or type(s) ~= "string" or #s < 1000 then ' ..
+        'ok, s = pcall(function() return game:HttpGet(%q .. "?t=" .. tostring(tick())) end) end',
+        CACHE, SCRIPT_URL)
     local code = table.concat({
         "task.spawn(function()",
         " if not game:IsLoaded() then game.Loaded:Wait() end",
@@ -179,7 +183,8 @@ local function queueSelf(force)
         " repeat task.wait(0.5)",
         "  local lp = P.LocalPlayer",
         "  local c = lp and lp.Character",
-        " until (c and c:FindFirstChild('HumanoidRootPart') and lp:FindFirstChildOfClass('PlayerGui')) or os.clock() - t0 > 60",
+        "  local pg = lp and lp:FindFirstChildOfClass('PlayerGui')",
+        " until (c and c:FindFirstChild('HumanoidRootPart') and pg and pg:FindFirstChild('AboveTopStrip')) or os.clock() - t0 > 90",
         -- le a espera salva na hora (vale mesmo se mudar depois de preparar)
         " local d = " .. tostring(S.execDelay),
         " pcall(function() d = tonumber(game:GetService('HttpService'):JSONDecode(readfile('RXWeather.json')).execDelay) or d end)",
@@ -283,19 +288,38 @@ local function joinServer(text)
         setStatus("Você já está nesse servidor")
         return
     end
-    queueSelf(true)
     setStatus("Entrando no servidor " .. job:sub(1, 8) .. "...")
-    local ok, err = pcall(function()
-        TeleportService:TeleportToPlaceInstance(place, job, player)
+    task.spawn(function()
+        if not safeTeleport(place, job) then setStatus("Não deu para entrar nesse servidor") end
     end)
-    if not ok then setStatus("Falhou: " .. tostring(err)) end
 end
 
+local teleporting = false
+local teleFailed = false
 connect(TeleportService.TeleportInitFailed, function(plr, result, msg)
     if plr == player then
+        teleporting = false
+        teleFailed = true
         setStatus("Não entrou: " .. tostring(result) .. " (" .. tostring(msg) .. ")")
     end
 end)
+
+-- um teleporte por vez; espera ate 25s pelo resultado antes de tentar outro
+local function safeTeleport(placeId, jobId)
+    if teleporting then return false end
+    teleporting, teleFailed = true, false
+    queueSelf(true)
+    task.wait(0.5)
+    local ok = pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, player) end)
+    if not ok then
+        teleporting = false
+        return false
+    end
+    local t0 = os.clock()
+    while teleporting and not teleFailed and os.clock() - t0 < 25 do task.wait(0.5) end
+    teleporting = false
+    return not teleFailed
+end
 
 step()
 ----------------------------------------------------------------
@@ -340,11 +364,10 @@ local function hop(manual)
             while #S.visited > 300 do table.remove(S.visited, 1) end
             save()
             if S.hopDelay > 0 then task.wait(S.hopDelay) end
-            local q = queueSelf(true)
-            setStatus("Trocando para " .. id:sub(1, 8) .. "..." ..
-                (q and "" or "\n(sem queue_on_teleport: use a pasta autoexec)"))
-            pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, id, player) end)
-            task.wait(10) -- ainda aqui = o teleporte falhou
+            setStatus("Trocando para " .. id:sub(1, 8) .. "...")
+            if not safeTeleport(game.PlaceId, id) then
+                task.wait(3) -- falhou (cheio/fechado): tenta outro
+            end
         end
         if not S.hunting and not manual then break end
     end
@@ -747,6 +770,7 @@ end)
 
 section("EXECUTAR DE NOVO")
 flag("Executar ao entrar em outro servidor", "autoExec")
+flag("Usar fila do executor", "useQueue")
 num("Esperar para executar (s)", "execDelay", 5, 120, 5)
 
 section("DISCORD")
@@ -829,8 +853,17 @@ if S.hunting then
     task.delay(3, hunt)
 end
 
+-- copia do script no PC (o proximo servidor carrega dela, sem internet)
+task.delay(15, function()
+    if unloaded or not writefile then return end
+    local ok, src = pcall(function() return game:HttpGet(SCRIPT_URL .. "?t=" .. tostring(tick())) end)
+    if ok and type(src) == "string" and #src > 1000 and src:find("RX WEATHER", 1, true) then
+        pcall(writefile, CACHE, src)
+    end
+end)
+
 -- prepara a execucao no proximo servidor (qualquer troca: procura, portal, entrar)
-task.delay(2, function()
+task.delay(20, function()
     if not unloaded then queueSelf() end
 end)
 
